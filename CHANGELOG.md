@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.2.0
+
+- Fixed Lexicon chapter registration so the userscript initializes without a missing-function error.
+- Fixed scored archive parsing to recognize the archive's rarity IDs.
+- Restored immediate archive-sample suggestions when full archive downloads fail or time out.
+- Restored Puffer Party lookups from Words & Language chapters, Daily submission counts, public pack reveal sheets, and previously visited pack sheets.
+- Restored migration of answer history, Party answers, and archive indexes from the previous helper.
+- Kept full answer sheets in a bounded in-memory cache while keeping the saved browser database compact.
+- Improved source ordering so AI candidates stay below published and historical answers when scores do not decide the order.
+- Added optional Groq answer generation with strict JSON output on supported models, manual generation, and opt-in automatic fallback.
+- Kept Groq disabled by default and labelled generated candidates as unverified AI suggestions.
+- Added draggable positioning for both the open panel and minimized launcher.
+- Improved archive download limits, diagnostics, and cache clearing for migrated data.
+
+## 2.1.0
+
+- Restored starter reveal lookups for all supported public packs.
+- Reused Party answers learned under other recognized restrictions when they still satisfy the current rule.
+- Updated Party suggestions in place when accepted answers change, without restarting archive lookups.
+- Added an optional Groq fallback with manager-stored API keys, manual generation, and opt-in automatic generation.
+- Clearly labels AI-generated candidates and keeps them below verified and historical sources.
+- Refined the panel styling and kept the AI settings collapsed by default.
+
+## 2.0.3
+
+- Party suggestions now use indexed archive samples immediately, even if full archive downloads fail.
+- Restored Words & Language chapter lookups for matching Puffer Party categories.
+- Added migration from the previous helper's answer cache, Party answers and archive index.
+- Party lookups now update progressively as each source finishes.
+- Historical samples remain available when archive expansion times out or is blocked.
+- Added per-source diagnostics for Party recovery.
+
 ## 2.0.2
 
 - Avoid restarting Puffer Party lookups when only the used-answer list changes.
