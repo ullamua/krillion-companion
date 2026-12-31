@@ -1,29 +1,23 @@
 # Krillion Companion
 
-A userscript for Krillion. It puts answer suggestions beside the game, keeps a local answer library, and checks older sources when the current puzzle has missing answers.
+A userscript for [Krillion](https://krillion.io/). It puts answer suggestions beside the game, sorted by rarity, with one key to fill in the best one.
+
+![Krillion Companion in a Puffer Party room](docs/screenshot.jpg)
 
 The code in this repository is an independent implementation. It does not include code from another Krillion userscript. Krillion, its services, and the external datasets remain the property of their respective owners.
 
 ## What it does
 
-- Supports Daily Dive, Unlimited, Words & Language, Movies, Sports, Geography, and Puffer Party.
-- Shows the best available answer first and keeps other answers underneath it.
-- Sorts suggestions by rarity, commonality, name, length, or shuffle.
-- Copies an answer or fills the game's answer field. It does not submit the answer for you.
-- Matches questions by both their identifier and normalized text. If one question does not match, the rest of the puzzle still loads.
-- Checks the local answer library, the Daily Dive dataset, and the public answer archive when a question has no current answer.
-- Shows archive-index samples immediately while attempting to retrieve the full answer sheet.
-- Restores Words & Language chapter lookups and reuses answer sheets from packs visited in the current browser.
-- Labels live results, saved answers, dataset entries, archive entries, and AI suggestions separately.
-- Tracks accepted answers and used answers in Puffer Party when the room updates are available.
-- Reuses answers accepted under other supported Party restrictions when they also satisfy the current restriction.
-- Checks for a new Daily Dive after its scheduled reset.
-- Includes a detachable panel, diagnostics, and a button to clear the local answer cache.
-- Lets you drag the panel or its minimized launcher to another position. Its position is saved in this browser.
-- Keeps the saved answer cache compact while retaining larger answer sheets in a bounded in-memory cache.
-- Offers optional Groq-generated candidates when the available answer sources have nothing useful. AI is off by default and its suggestions are clearly marked.
+- Works in Daily Dive, Unlimited, Words & Language, Movies, Sports, Geography and Puffer Party.
+- Puts a top pick first, with its score, rarity tier and where the answer came from.
+- Fills the answer field with **Alt+Enter**. Press it again for the next pick. You always press send yourself.
+- In Puffer Party it follows the room live: answers that were already used or refused disappear, and the panel flashes on your turn.
+- Filters by rarity tier or text, and sorts by rarity, popularity, name, length or shuffle.
+- Remembers accepted Party answers and reuses them when a later rule allows it.
+- Draggable, minimizes with **Alt+K**, and can move into its own window.
+- Optional Groq guesses when no source has an answer. Off by default and labelled as guesses.
 
-Historical suggestions are not guarantees. An answer accepted in an earlier puzzle may not be accepted in the current one. AI suggestions are not verified by Krillion and should be checked before submitting.
+Historical suggestions are not guarantees. An answer accepted in an earlier puzzle may be refused today, and AI guesses are not checked by Krillion.
 
 ## Install
 
@@ -59,19 +53,23 @@ The script uses page-context hooks to observe the game's puzzle and Party update
 
 ## Use it
 
-Open a supported Krillion game page. The Companion panel appears in the top-right corner.
+Open a Krillion game page. The panel appears in the top right corner.
 
-- **Copy** puts an answer on the clipboard.
-- **Fill answer** puts it in the current answer field. Submit it in Krillion yourself.
-- **Rarest first** sorts scored answers from the highest score down.
-- **Common first** reverses that order.
-- The search field filters questions and suggestions.
-- **Refresh** reloads the current puzzle data.
-- **Detach** moves the panel into its own window. Use **Attach** to bring it back.
-- Drag the panel's top bar to move it. When minimized, drag the small Companion launcher instead.
-- Open **Diagnostics and source activity** to see cache information and recent lookup errors.
-- Use **Clear local answer cache** to remove saved answers and the downloaded archive index from this browser. This also removes imported data from the previous helper.
-- Open **AI suggestions (optional)** only if you want to configure your own Groq API key. You can request suggestions manually or enable automatic generation after other sources fail. Automatic generation is off by default.
+| Action | How |
+| --- | --- |
+| Fill the top pick, then the next one | **Alt+Enter** |
+| Hide or show the panel | **Alt+K** |
+| Fill a specific answer | Click it, or **Fill** on the top pick |
+| Copy an answer | The copy button beside it |
+| Move the panel | Drag its top bar, or the small launcher when minimized |
+| Separate window | The arrow button in the top bar |
+| Settings, Groq key, activity log | The sliders button |
+
+### Nothing shows up?
+
+1. Reload the page. The script has to start before the game connects to a room.
+2. Make sure only one copy of Companion is enabled in your userscript manager.
+3. Open settings and read **Activity** for the source that failed.
 
 ## How answer recovery works
 
@@ -81,7 +79,7 @@ For Puffer Party, Companion combines answers previously accepted in the room, sa
 
 Questions are matched using their identifier and normalized wording. Normalization handles case, spacing, Unicode forms, quotes, and common punctuation differences. It does not use loose fuzzy matching, because a similar-looking question can have a different answer set.
 
-If all available data sources fail to find an answer, the optional Groq fallback can generate candidate answers when the user has configured it. These are marked as AI suggestions, kept below published and historical results, and are never presented as verified answers. Groq can still make mistakes, and it cannot guarantee an answer for every category.
+If all available data sources fail to find an answer, the optional Groq fallback can generate candidate answers when the user has configured it. These are marked as AI guesses and are never presented as verified answers. Groq can still make mistakes, and it cannot guarantee an answer for every category.
 
 ## Data and privacy
 
@@ -92,7 +90,7 @@ Companion has no server of its own and does not ask for a Krillion password. Req
 - [Krillion answer archive](https://krilliongame.com/krillion-answers/) for older answer sheets, archive indexes, and submission counts.
 - [Groq API](https://console.groq.com/docs) only when the optional AI feature is configured and used.
 
-The answer cache, archive index, and preferences are stored in your browser's local storage on `krillion.io`. The optional Groq API key is stored separately in the userscript manager's storage. This is still browser-side storage, not a secure vault. Do not share the key, put it in the source code, or commit it to GitHub. Groq requests are sent directly from your browser when the feature is used, and may use your account quota or incur charges depending on your plan. Set account limits before enabling automatic generation. There is no analytics, telemetry, or Companion-operated account system. Puffer Party tracking reads category and accepted-answer events from the active room connection. It does not save player names or chat messages.
+The answer cache, archive index, and preferences are stored in your browser's local storage on `krillion.io`. The optional Groq API key is stored separately in the userscript manager's storage. This is still browser-side storage, not a secure vault. Do not share the key, put it in the source code, or commit it to GitHub. Groq requests are sent directly from your browser when the feature is used, and may use your account quota or incur charges depending on your plan. Set account limits before enabling automatic generation. There is no analytics, telemetry, or Companion-operated account system. A small script placed in the page reads category and answer events from the active room connection, because a sandboxed userscript cannot see it. It does not save player names or chat messages.
 
 The script does not unlock paid or locked puzzles. Open a puzzle normally in Krillion first. It also does not automate answer submission.
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.0.0
+
+- Fixed Puffer Party showing no answers. The userscript sandbox hid the game's connection from the script, so the hooks now run inside the page.
+- Fixed answers from the dataset and public sheets being lost after a page reload.
+- Fixed Alt+Enter on the number pad submitting the answer instead of filling it.
+- New window design with a top pick card, rarity tier filters, compact answer rows and a settings view.
+- Added Alt+Enter to fill and cycle picks, Alt+K to hide, and a flashing border on your turn.
+- Answers refused by a room are hidden for that category.
+- Top picks no longer come from answers only a few players typed when better ones exist.
+- Raised the Groq response limit so GPT-OSS models return complete answers.
+
 ## 2.2.0
 
 - Fixed Lexicon chapter registration so the userscript initializes without a missing-function error.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Krillion Companion
 // @namespace    https://github.com/ullamua/krillion-companion
-// @version      2.2.0
+// @version      3.0.0
 // @description  Answer lookup, rarity sorting, history recovery and Puffer Party suggestions for Krillion.
 // @author       ullamua
 // @homepageURL  https://github.com/ullamua/krillion-companion
@@ -22,7 +22,9 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.0';
+  const VERSION = '3.0.0';
+  const FEED_EVENT = 'krillion-companion:feed';
+  const MISS_KEY = 'krillion-companion:refused:v1';
   const DB_KEY = 'krillion-companion:answers:v2';
   const PREF_KEY = 'krillion-companion:preferences:v1';
   const ARCHIVE_CACHE_KEY = 'krillion-companion:archive-index:v1';
@@ -229,10 +231,14 @@
   const state = {
     db: new Map(),
     dbAnswerCount: 0,
-    meta: { historyFetchedAt: 0, archiveFetchedAt: 0 },
+    meta: { archiveFetchedAt: 0 },
     prefs: { order: 'rare' },
     archiveIndex: new Map(),
     fullAnswers: new Map(),
+    // Shared sources live in memory only. They are far larger than what localStorage
+    // can hold, so each page load reads them again (mostly from the browser cache).
+    reference: new Map(),
+    loaded: { history: false, packsAt: 0, popularityAt: 0 },
     shuffleRanks: new Map(),
     historyPromise: null,
     dailyPopularityPromise: null,
@@ -263,7 +269,14 @@
     originDocument: document,
     popup: null,
     party: null,
-    partyFeedId: 0,
+    feed: { id: 0, code: '' },
+    misses: new Map(),
+    status: { message: '', tone: 'idle' },
+    signature: '',
+    tier: '',
+    expanded: new Set(),
+    shown: new Map(),
+    toastTimer: null,
     observedPuzzle: null,
     observationId: 0,
     timers: [],
@@ -304,7 +317,8 @@
       count,
       tier,
       date,
-      source: item.source ?? fallback.source ?? 'saved'
+      source: item.source ?? fallback.source ?? 'saved',
+      current: item.current === true
     };
   }
 
@@ -375,6 +389,7 @@
   function readPreferences() {
     try {
       const prefs = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
+      state.prefs.minimized = prefs?.minimized === true;
       if (prefs && ['rare', 'common', 'alpha', 'reverse', 'short', 'long', 'shuffle'].includes(prefs.order)) state.prefs.order = prefs.order;
     } catch { /* Preferences are optional. */ }
   }
@@ -468,7 +483,10 @@
     if (first < 0 || last <= first) throw new Error('Groq did not return the expected JSON object.');
     const parsed = JSON.parse(cleaned.slice(first, last + 1));
     const values = Array.isArray(parsed.answers) ? parsed.answers : [];
-    return values.map(value => typeof value === 'string' ? value : value?.answer).filter(value => typeof value === 'string');
+    return values.map(value => typeof value === 'string' ? value : value?.answer)
+      .filter(value => typeof value === 'string')
+      // Models like to add a note in brackets, which the game would refuse.
+      .map(value => value.replace(/\s*\([^()]*\)\s*$/, ''));
   }
 
   async function groqChat(question, options = {}) {
@@ -493,6 +511,7 @@
       'Use real, established answers for songs, movies, public figures, sports, places and factual categories. Never invent titles or facts.',
       'For word questions, obey all spelling, character, letter and word-count restrictions.',
       'Do not include these already known or used answers: ' + (excluded.length ? excluded.join(' | ') : 'none') + '.',
+      'Each answer is exactly what a player would type: no explanations, sources or brackets.',
       'Return fewer results rather than guessing. Return only a JSON object with an answers array of strings.'
     ].join('\n');
     const response = await groqRequest({
@@ -502,7 +521,7 @@
         { role: 'user', content: prompt }
       ],
       temperature: 0.35,
-      max_completion_tokens: 650,
+      max_completion_tokens: 1500,
       reasoning_effort: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'].includes(state.groq.model) ? 'low' : undefined,
       response_format: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'].includes(state.groq.model) ? {
         type: 'json_schema',
@@ -673,8 +692,12 @@
         const id = answerKey(item?.answer);
         if (!item || !id) continue;
         const old = merged.get(id);
-        if (!old || sourceRank(item.source) > sourceRank(old.source) ||
-          (sourceRank(item.source) === sourceRank(old.source) && item.date >= old.date)) merged.set(id, item);
+        if (!old) { merged.set(id, item); continue; }
+        const better = sourceRank(item.source) > sourceRank(old.source) ||
+          (sourceRank(item.source) === sourceRank(old.source) && item.date >= old.date);
+        const [main, other] = better ? [item, old] : [old, item];
+        merged.set(id, { ...main, score: main.score ?? other.score, count: main.count ?? other.count,
+          tier: main.tier || other.tier, current: main.current || other.current });
       }
     }
     return limitAnswerMix([...merged.values()], MAX_ACTIVE_ANSWERS);
@@ -692,8 +715,15 @@
     }
   }
 
+  function addReference(question, records) {
+    const key = questionKey(question);
+    if (!key || !records.length) return;
+    state.reference.set(key, combineAnswers(state.reference.get(key), records));
+  }
+
   function fullAnswersFor(question) {
-    return state.fullAnswers.get(questionKey(question)) ?? [];
+    const key = questionKey(question);
+    return combineAnswers(state.reference.get(key), state.fullAnswers.get(key));
   }
 
   function tierFromScore(score) {
@@ -710,7 +740,8 @@
     if (!Array.isArray(items)) return [];
     return items.map(item => {
       const score = Number.isFinite(item?.score) ? item.score : null;
-      return cleanAnswer({ ...item, score, source, date: item?.date ?? date, tier: item?.tier || (score !== null ? tierFromScore(score) : '') });
+      const current = ['live', 'pack', 'popularity'].includes(source);
+      return cleanAnswer({ ...item, score, source, current, date: item?.date ?? date, tier: item?.tier || (score !== null ? tierFromScore(score) : '') });
     }).filter(Boolean);
   }
 
@@ -806,12 +837,12 @@
 
   async function syncDailyDataset(options = {}) {
     if (state.historyPromise) return state.historyPromise;
-    if (Date.now() - state.meta.historyFetchedAt < DAY) return;
+    if (state.loaded.history) return;
     if (Date.now() < state.historyRetryAt) throw new Error('Historical dataset retry is paused after a recent failure.');
     state.historyPromise = (async () => {
       if (!options.silent) setStatus('Updating the historical answer database...');
       try {
-        const dives = await fetchJson(HISTORY_URL, { limit: 22000000, timeout: 25000 });
+        const dives = await fetchJson(HISTORY_URL, { limit: 22000000, timeout: 25000, cache: 'default' });
         if (!Array.isArray(dives)) throw new Error('Unexpected dataset format');
         let questions = 0;
         let processed = 0;
@@ -823,22 +854,20 @@
             for (const tier of prompt.tiers) {
               const info = TIERS.get(tier?.name);
               if (!info || !Array.isArray(tier.picks)) continue;
-              for (const answer of tier.picks.slice(0, 35)) {
+              for (const answer of tier.picks.slice(0, 200)) {
                 if (typeof answer === 'string') records.push({ answer, score: info.score, tier: info.id, source: 'dataset', date: dive.date });
               }
             }
             if (records.length) {
-              rememberFullAnswers(prompt.q, records);
-              mergeAnswers(prompt.q, records);
+              addReference(prompt.q, records);
               questions++;
             }
           }
           if (++processed % 35 === 0) await new Promise(resolve => setTimeout(resolve, 0));
         }
         if (!questions) throw new Error('No usable historical records were found');
-        state.meta.historyFetchedAt = Date.now();
+        state.loaded.history = true;
         state.historyRetryAt = 0;
-        scheduleStoreSave();
         addDiagnostic(`Historical dataset refreshed. ${questions} question records imported.`);
       } catch (error) {
         state.historyRetryAt = Date.now() + 30 * 60 * 1000;
@@ -957,7 +986,6 @@
     const pending = (async () => {
       const sheet = await gameJson(path, AbortSignal.timeout(20000));
       if (!Array.isArray(sheet?.rounds)) throw new Error('Lexicon chapter returned an unexpected answer sheet.');
-      let imported = 0;
       let usable = 0;
       const date = new Date().toISOString().slice(0, 10);
       for (const round of sheet.rounds) {
@@ -966,7 +994,7 @@
         if (records.length) {
           usable++;
           rememberFullAnswers(round.text, records);
-          imported += mergeAnswers(round.text, records, { packPath: path });
+          mergeAnswers(round.text, records, { packPath: path });
         }
       }
       if (!usable) throw new Error('No usable answers were found in this Lexicon chapter.');
@@ -985,14 +1013,13 @@
 
   async function syncPublicPackSheets() {
     if (state.publicPackPromise) return state.publicPackPromise;
-    if (Date.now() - (state.meta.publicPackFetchedAt ?? 0) < 7 * DAY) return 0;
+    if (Date.now() - state.loaded.packsAt < 6 * HOUR) return 0;
     if (Date.now() < state.publicPackRetryAt) return 0;
 
     state.publicPackPromise = (async () => {
       const results = await Promise.allSettled(PUBLIC_PACK_REVEALS.map(async pack => {
         const sheet = await gameJson(pack.path, AbortSignal.timeout(30000));
         if (!Array.isArray(sheet?.rounds)) throw new Error('Unexpected answer sheet');
-        let imported = 0;
         let usable = 0;
         const date = new Date().toISOString().slice(0, 10);
         for (const round of sheet.rounds) {
@@ -1000,20 +1027,18 @@
           const records = recordsFromList(round.answers, 'pack', date);
           if (!records.length) continue;
           usable++;
-          rememberFullAnswers(round.text, records);
-          imported += mergeAnswers(round.text, records, { packPath: pack.path });
+          addReference(round.text, records);
         }
         if (!usable) throw new Error('Answer sheet contained no usable questions.');
-        return { name: pack.name, imported };
+        return pack.name;
       }));
       const successful = results.filter(item => item.status === 'fulfilled');
       results.forEach((result, index) => {
         if (result.status === 'rejected') addDiagnostic(`${PUBLIC_PACK_REVEALS[index].name} starter sheet unavailable: ${result.reason?.message ?? 'request failed'}`);
       });
       if (successful.length === PUBLIC_PACK_REVEALS.length) {
-        state.meta.publicPackFetchedAt = Date.now();
+        state.loaded.packsAt = Date.now();
         state.publicPackRetryAt = 0;
-        scheduleStoreSave();
       } else {
         state.publicPackRetryAt = Date.now() + 30 * 60 * 1000;
       }
@@ -1154,7 +1179,7 @@
 
   function cachedAnswers(question) {
     return (state.db.get(questionKey(question))?.answers ?? []).map(item =>
-      ['live', 'pack'].includes(item.source) ? { ...item, source: 'saved' } : item);
+      ['live', 'pack'].includes(item.source) ? { ...item, source: 'saved', current: false } : { ...item, current: false });
   }
 
   async function recoverQuestion(row, current, loadId) {
@@ -1176,7 +1201,7 @@
         row.answers = combineAnswers(row.answers, fullAnswersFor(row.question), datasetAnswers);
         row.note = row.answers.length ? 'Historical dataset checked. Checking the public archive for more answers.' : 'No saved match yet. Checking the historical archive.';
         render();
-      } catch (error) {
+      } catch {
         if (!isCurrent()) return;
         row.note = 'Historical dataset unavailable. Checking the public archive.';
         render();
@@ -1263,7 +1288,7 @@
   async function syncDailyPopularity() {
     if (state.dailyPopularityPromise) return state.dailyPopularityPromise;
     if (Date.now() < state.dailyPopularityRetryAt) return 0;
-    if (Date.now() - (state.meta.dailyPopularityFetchedAt ?? 0) < 15 * 60 * 1000) return 0;
+    if (Date.now() - state.loaded.popularityAt < 15 * 60 * 1000) return 0;
 
     state.dailyPopularityPromise = (async () => {
       try {
@@ -1273,17 +1298,11 @@
         }
         const data = await gameJson(`/api/answer-popularity?date=${puzzle.date}`, AbortSignal.timeout(15000));
         const prompts = mapPopularity(puzzle, data);
-        let imported = 0;
-        for (const prompt of prompts) {
-          if (!prompt.answers.length) continue;
-          rememberFullAnswers(prompt.text, prompt.answers);
-          imported += mergeAnswers(prompt.text, prompt.answers);
-        }
-        state.meta.dailyPopularityFetchedAt = Date.now();
+        for (const prompt of prompts) addReference(prompt.text, prompt.answers);
+        state.loaded.popularityAt = Date.now();
         state.dailyPopularityRetryAt = 0;
-        if (imported) scheduleStoreSave();
-        addDiagnostic(`Daily popularity checked. ${imported.toLocaleString()} answer records added.`);
-        return imported;
+        addDiagnostic('Daily popularity checked.');
+        return prompts.length;
       } catch (error) {
         state.dailyPopularityRetryAt = Date.now() + 15 * 60 * 1000;
         addDiagnostic(`Daily popularity unavailable: ${error.message}`);
@@ -1293,53 +1312,6 @@
       }
     })();
     return state.dailyPopularityPromise;
-  }
-
-  function context() {
-    const path = location.pathname.replace(/\/+$/, '') || '/';
-    if (path === '/') return { kind: 'daily', key: 'daily', name: 'Daily Dive' };
-    const partyMatch = path.match(/^\/party(?:\/([A-Z]{4}))?$/i);
-    if (partyMatch) {
-      const code = partyMatch[1]?.toUpperCase();
-      const party = code && state.party?.code === code ? state.party : null;
-      return { kind: 'party', code: code ?? '', party,
-        key: `party:${code ?? 'lobby'}:${party?.phase ?? 'connecting'}:${party?.identity ?? ''}` };
-    }
-    const pack = PACKS[path];
-    if (!pack) return null;
-    const param = new URLSearchParams(location.search).get('game');
-    const requested = /^[1-9]\d*$/.test(param ?? '') ? Number(param) : null;
-    const observed = state.observedPuzzle?.pack === pack.id ? state.observedPuzzle : null;
-    const game = requested ?? observed?.game ?? null;
-    return { kind: 'pack', ...pack, game, observed: observed?.game === game ? observed : null,
-      key: `${pack.id}:${game ?? 'waiting'}:${observed?.sequence ?? 0}` };
-  }
-
-  function observeFetch() {
-    window.fetch = function (...args) {
-      const pending = Reflect.apply(nativeFetch, this, args);
-      try {
-        const [resource, options] = args;
-        const url = new URL(typeof resource === 'string' || resource instanceof URL ? resource : resource.url, location.href);
-        const match = url.pathname.match(/^\/api\/(?:packs\/(lexicon|movies|sports|geography)|(unlimited))\/([1-9]\d*)\/?$/);
-        const requestedPack = match?.[1] ?? (match?.[2] ? 'classic' : null);
-        const method = options?.method ?? resource?.method ?? 'GET';
-        const pagePack = PACKS[location.pathname.replace(/\/+$/, '')];
-        if (url.origin === location.origin && match && method.toUpperCase() === 'GET' && pagePack?.id === requestedPack) {
-          const headers = new Headers(options?.headers ?? resource?.headers);
-          const sequence = ++state.observationId;
-          state.observedPuzzle = {
-            pack: requestedPack, game: Number(match[3]), sequence,
-            unlock: headers.get('x-krillion-unlock'),
-            result: pending.then(async response => ({
-              status: response.status,
-              data: response.ok ? await response.clone().json() : null
-            })).catch(() => ({ status: 0, data: null }))
-          };
-        }
-      } catch { /* Leave unsupported fetch forms untouched. */ }
-      return pending;
-    };
   }
 
   function partyRuleLookup(question) {
@@ -1385,149 +1357,257 @@
     return related;
   }
 
-  function cleanPartyEvents(items) {
-    return (Array.isArray(items) ? items : []).slice(-500)
-      .filter(item => item && ['pass', 'category'].includes(item.kind))
-      .map(item => ({ kind: item.kind, index: item.index, answer: item.answer, tier: item.tier, seq: item.seq }));
-  }
+  // Runs inside the game's own page. A userscript with GM grants is sandboxed, so
+  // patching window.WebSocket or window.fetch from the sandbox never reaches the game.
+  // This function is injected as source text and must not use anything outside itself.
+  function pageHooks(eventName) {
+    if (window.__krillionCompanion) return;
+    window.__krillionCompanion = true;
+    let connections = 0;
+    const emit = message => document.dispatchEvent(new CustomEvent(eventName, { detail: JSON.stringify(message) }));
+    const safely = task => { try { task(); } catch { /* The game must never notice a helper error. */ } };
 
-  function trackParty(code) {
-    const feedId = ++state.partyFeedId;
-    let room = null;
-    let identity = '';
-    let used = new Set();
-    let lastSeq = -1;
-    let publishedSignature = '';
-    function publish(phase, category = null, complete = false) {
-      if (feedId !== state.partyFeedId) return;
-      const signature = JSON.stringify([code, phase, identity, category?.accepted, complete, [...used].sort()]);
-      if (signature === publishedSignature) return;
-      publishedSignature = signature;
-      state.party = { code, phase, category, identity, used: new Set(used), complete, revision: (state.party?.revision ?? 0) + 1 };
-      renderCurrent();
+    function emitRoom(id, code, message) {
+      if (!['snap', 'patch', 'gone', 'removed'].includes(message?.t)) return;
+      const trimmed = { ...message };
+      if (trimmed.room) trimmed.room = { ...trimmed.room, chat: undefined };
+      if (trimmed.patch) trimmed.patch = { ...trimmed.patch, chat: undefined, chatAll: undefined };
+      emit({ type: 'room', id, code, message: trimmed });
     }
-    function reset(phase) {
-      room = null;
-      identity = '';
-      used = new Set();
-      lastSeq = -1;
-      publish(phase);
-    }
-    function consume(next) {
-      if (!next || !Number.isSafeInteger(next.version)) return reset('syncing');
-      const category = next.category && typeof next.category.text === 'string' && Number.isSafeInteger(next.category.index)
-        ? { text: next.category.text, index: next.category.index, accepted: Number.isSafeInteger(next.category.accepted) ? next.category.accepted : null }
-        : null;
-      const gameId = next.gameId ?? next.gameNumber;
-      const nextIdentity = JSON.stringify([gameId, category?.index, questionKey(category?.text)]);
-      const sameCategory = identity === nextIdentity;
-      const oldSeq = lastSeq;
-      let learnedNewAnswer = false;
-      if (!sameCategory) { used = new Set(); lastSeq = -1; }
-      identity = nextIdentity;
-      let marker = null;
-      const currentMarker = category ? next.events.findLastIndex(event => event.kind === 'category' && event.index === category.index) : -1;
-      for (let index = 0; index < next.events.length; index++) {
-        const event = next.events[index];
-        if (event.kind === 'category') marker = event.index;
-        if (event.kind !== 'pass' || typeof event.answer !== 'string') continue;
-        const isNew = Number.isSafeInteger(event.seq) && event.seq > oldSeq;
-        const belongs = category && ((marker === category.index && index > currentMarker) ||
-          (marker === null && currentMarker < 0 && sameCategory && isNew));
-        if (!belongs) continue;
-        used.add(answerKey(event.answer));
-        const tier = tierInfoFor(event.tier);
-        learnedNewAnswer = mergeAnswers(category.text, [{ answer: event.answer, tier: tier?.id ?? '', score: tier?.score ?? null,
-          source: 'party', date: new Date().toISOString().slice(0, 10) }]) > 0 || learnedNewAnswer;
-      }
-      for (const event of next.events) if (Number.isSafeInteger(event.seq)) lastSeq = Math.max(lastSeq, event.seq);
-      room = { ...next, events: next.events };
-      const complete = category?.accepted != null && used.size >= category.accepted;
-      publish(next.phase, category, complete);
-      if (learnedNewAnswer) scheduleStoreSave();
-    }
-    return {
-      receive(message) {
-        if (feedId !== state.partyFeedId) return;
-        if (message?.t === 'snap' && message.room) return consume({ ...message.room, events: cleanPartyEvents(message.room.events) });
-        if (message?.t === 'patch') {
-          const patch = message.patch;
-          if (!room || !patch || patch.base !== room.version) return reset('syncing');
-          const next = { ...room, version: patch.v };
-          for (const field of ['phase', 'gameId', 'gameNumber', 'category']) {
-            if (Object.hasOwn(patch.set ?? {}, field)) next[field] = patch.set[field];
-          }
-          if (Array.isArray(patch.eventsAll)) next.events = cleanPartyEvents(patch.eventsAll);
-          else if (Array.isArray(patch.events)) next.events = [...room.events, ...cleanPartyEvents(patch.events)].slice(-500);
-          return consume(next);
-        }
-        if (['gone', 'removed'].includes(message?.t)) reset('disconnected');
-      },
-      close() { reset('disconnected'); }
+
+    const nativeFetch = window.fetch;
+    window.fetch = function (...args) {
+      const pending = Reflect.apply(nativeFetch, this, args);
+      safely(() => {
+        const [resource, options] = args;
+        const url = new URL(resource?.url ?? resource, location.href);
+        const match = url.pathname.match(/^\/api\/(?:packs\/(lexicon|movies|sports|geography)|(unlimited))\/([1-9]\d*)\/?$/);
+        const method = options?.method ?? resource?.method ?? 'GET';
+        if (!match || url.origin !== location.origin || method.toUpperCase() !== 'GET') return;
+        const headers = new Headers(options?.headers ?? resource?.headers);
+        const puzzle = { type: 'puzzle', pack: match[1] ?? 'classic', game: Number(match[3]), unlock: headers.get('x-krillion-unlock') };
+        pending.then(async response => {
+          emit({ ...puzzle, status: response.status, data: response.ok ? await response.clone().json() : null });
+        }).catch(() => {});
+      });
+      return pending;
     };
-  }
 
-  function observePartyStreams() {
     if (typeof window.WebSocket === 'function') {
-      const NativeWebSocket = window.WebSocket;
-      window.WebSocket = new Proxy(NativeWebSocket, {
+      window.WebSocket = new Proxy(window.WebSocket, {
         construct(Target, args, newTarget) {
           const socket = Reflect.construct(Target, args, newTarget);
-          try {
+          safely(() => {
             const url = new URL(args[0], location.href);
-            const match = url.pathname.match(/^\/rooms\/([A-Z]{4})\/ws$/);
-            if (url.origin === 'wss://party.krillion.io' && match) {
-              const tracker = trackParty(match[1]);
-              socket.addEventListener('message', event => {
-                if (typeof event.data !== 'string') return;
-                try { tracker.receive(JSON.parse(event.data)); } catch { /* Ignore invalid room messages. */ }
+            const code = url.hostname === 'party.krillion.io' && url.pathname.match(/^\/rooms\/([A-Z]{4})\/ws$/)?.[1];
+            if (!code) return;
+            const id = ++connections;
+            const submitted = new Map();
+            const send = socket.send;
+            socket.send = function (data) {
+              safely(() => {
+                const message = JSON.parse(data);
+                if (message.t === 'act' && message.action?.type === 'submit') submitted.set(message.cid, message.action.text);
               });
-              socket.addEventListener('close', () => tracker.close());
-            }
-          } catch { /* Keep the game's connection unchanged. */ }
+              return Reflect.apply(send, this, [data]);
+            };
+            socket.addEventListener('message', event => safely(() => {
+              const message = JSON.parse(event.data);
+              if (message.t === 'ack' && submitted.has(message.cid)) {
+                if (message.submit?.why === 'miss') emit({ type: 'miss', code, answer: submitted.get(message.cid) });
+                submitted.delete(message.cid);
+              }
+              emitRoom(id, code, message);
+            }));
+            socket.addEventListener('close', () => emit({ type: 'closed', id }));
+          });
           return socket;
         }
       });
     }
+
     if (typeof window.EventSource === 'function') {
-      const NativeEventSource = window.EventSource;
-      window.EventSource = new Proxy(NativeEventSource, {
+      window.EventSource = new Proxy(window.EventSource, {
         construct(Target, args, newTarget) {
           const stream = Reflect.construct(Target, args, newTarget);
-          try {
+          safely(() => {
             const url = new URL(args[0], location.href);
-            const match = url.pathname.match(/^\/api\/party\/([A-Z]{4})\/stream$/);
-            if (url.origin === location.origin && match) {
-              const tracker = trackParty(match[1]);
-              stream.addEventListener('room', event => {
-                try { tracker.receive({ t: 'snap', room: JSON.parse(event.data) }); } catch { /* Ignore invalid room messages. */ }
-              });
-              stream.addEventListener('error', () => tracker.close());
-            }
-          } catch { /* Keep the game's stream unchanged. */ }
+            const code = url.origin === location.origin && url.pathname.match(/^\/api\/party\/([A-Z]{4})\/stream$/)?.[1];
+            if (!code) return;
+            const id = ++connections;
+            stream.addEventListener('room', event => safely(() => emitRoom(id, code, { t: 'snap', room: JSON.parse(event.data) })));
+            stream.addEventListener('error', () => emit({ type: 'closed', id }));
+          });
           return stream;
         }
       });
     }
   }
 
+  function installHooks() {
+    document.addEventListener(FEED_EVENT, event => {
+      try { handleFeed(JSON.parse(event.detail)); }
+      catch (error) { addDiagnostic(`Game update could not be read: ${error.message}`); }
+    });
+    const script = document.createElement('script');
+    script.textContent = `(${pageHooks})(${JSON.stringify(FEED_EVENT)});`;
+    (document.head ?? document.documentElement).append(script);
+    script.remove();
+  }
+
+  function handleFeed(data) {
+    if (data.type === 'puzzle') {
+      if (PACKS[currentPath()]?.id !== data.pack) return;
+      state.observedPuzzle = { ...data, sequence: ++state.observationId };
+      updateActive();
+      return;
+    }
+    if (data.type === 'miss') {
+      rememberMiss(state.party?.category?.text, data.answer);
+      renderCurrent();
+      return;
+    }
+    if (data.type === 'closed') {
+      if (data.id !== state.feed.id) return;
+      state.party = null;
+      renderCurrent();
+      return;
+    }
+    if (data.type !== 'room' || data.id < state.feed.id) return;
+    if (data.id !== state.feed.id || data.code !== state.feed.code) {
+      state.feed = { id: data.id, code: data.code, room: null, identity: '', used: new Set(), lastSeq: -1 };
+    }
+    const room = nextRoom(state.feed.room, data.message);
+    if (room === undefined) return;
+    state.feed.room = room;
+    state.party = room ? readRoom(room) : null;
+    renderCurrent();
+  }
+
+  // Returns the new room, null when the room is gone, or undefined when nothing changed.
+  function nextRoom(room, message) {
+    if (message.t === 'gone' || message.t === 'removed') return null;
+    if (message.t === 'snap') return message.room ?? undefined;
+    const patch = message.patch;
+    // A missed patch is followed by a fresh snapshot, so keep showing what we have.
+    if (!room || !patch || patch.base !== room.version) return undefined;
+    const next = { ...room, ...patch.set, version: patch.v };
+    const events = patch.eventsAll ?? (patch.events ? [...(room.events ?? []), ...patch.events] : null);
+    if (events) next.events = patch.eventsLength === undefined ? events.slice(-500) : events.slice(Math.max(0, events.length - patch.eventsLength));
+    return next;
+  }
+
+  function seatId(code) {
+    try { return JSON.parse(sessionStorage.getItem(`krillion-party-seat:${code}`))?.playerId ?? null; }
+    catch { return null; }
+  }
+
+  function readRoom(room) {
+    const feed = state.feed;
+    const category = typeof room.category?.text === 'string' ? room.category : null;
+    const identity = category ? JSON.stringify([room.gameId ?? room.gameNumber, category.index, questionKey(category.text)]) : '';
+    if (identity !== feed.identity) {
+      feed.identity = identity;
+      feed.used = new Set();
+      feed.lastSeq = -1;
+    }
+    const events = Array.isArray(room.events) ? room.events : [];
+    const start = category ? events.findLastIndex(event => event.kind === 'category' && event.index === category.index) : -1;
+    let learned = 0;
+    events.forEach((event, position) => {
+      if (!category || event.kind !== 'pass' || typeof event.answer !== 'string') return;
+      const belongs = start >= 0 ? position > start : event.seq > feed.lastSeq && feed.lastSeq >= 0;
+      const id = answerKey(event.answer);
+      if (!belongs || feed.used.has(id)) return;
+      feed.used.add(id);
+      const tier = tierInfoFor(event.tier);
+      learned += mergeAnswers(category.text, [{ answer: event.answer, tier: tier?.id ?? '', score: tier?.score ?? null, source: 'party', date: today() }]);
+    });
+    for (const event of events) if (Number.isSafeInteger(event.seq)) feed.lastSeq = Math.max(feed.lastSeq, event.seq);
+    if (learned) scheduleStoreSave();
+    const me = seatId(feed.code);
+    return { code: feed.code, phase: room.phase, category, identity, used: feed.used, myTurn: room.phase === 'round' && me !== null && room.holderId === me };
+  }
+
+  // Backup for when the room feed is unavailable, for example when the script
+  // was installed after the room had already connected.
+  function partyFromPage(code) {
+    const card = [...document.querySelectorAll('.ds-card:not(.cleared):not(.gone)')]
+      .find(item => item.querySelector('.prompt') && item.getClientRects().length);
+    const text = card?.querySelector('.prompt').textContent.trim();
+    return {
+      code, fromPage: true, used: new Set(), myTurn: false,
+      phase: text ? 'round' : 'waiting',
+      category: text ? { text } : null,
+      identity: text ? questionKey(text) : ''
+    };
+  }
+
+  function currentPath() {
+    return location.pathname.replace(/\/+$/, '') || '/';
+  }
+
+  function context() {
+    const path = currentPath();
+    if (path === '/') return { kind: 'daily', key: 'daily', name: 'Daily Dive' };
+    const partyMatch = path.match(/^\/party(?:\/([A-Z]{4}))?$/i);
+    if (partyMatch) {
+      const code = partyMatch[1]?.toUpperCase() ?? '';
+      const party = !code ? null : state.party?.code === code ? state.party : partyFromPage(code);
+      return { kind: 'party', name: 'Puffer Party', code, party, key: `party:${code}:${party?.fromPage ? 'page' : 'feed'}:${party?.identity ?? ''}` };
+    }
+    const pack = PACKS[path];
+    if (!pack) return null;
+    const param = new URLSearchParams(location.search).get('game');
+    const requested = /^[1-9]\d*$/.test(param ?? '') ? Number(param) : null;
+    const observed = state.observedPuzzle?.pack === pack.id ? state.observedPuzzle : null;
+    const game = requested ?? observed?.game ?? null;
+    return { kind: 'pack', ...pack, game, observed: observed?.game === game ? observed : null,
+      key: `${pack.id}:${game ?? 'waiting'}:${observed?.sequence ?? 0}` };
+  }
+
+  function readMisses() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(MISS_KEY) || '[]');
+      state.misses = new Map(saved.map(([question, answers]) => [question, new Set(answers)]));
+    } catch { state.misses = new Map(); }
+  }
+
+  // Answers the room refused are hidden for that category from then on.
+  function rememberMiss(question, answer) {
+    const key = questionKey(question);
+    const id = answerKey(answer);
+    if (!key || !id) return;
+    const list = state.misses.get(key) ?? new Set();
+    list.add(id);
+    state.misses.delete(key);
+    state.misses.set(key, list);
+    try {
+      localStorage.setItem(MISS_KEY, JSON.stringify([...state.misses].slice(-300).map(([name, answers]) => [name, [...answers].slice(-60)])));
+    } catch { /* The list is only a convenience. */ }
+  }
+
+  function today() {
+    return new Date().toISOString().slice(0, 10);
+  }
+
   function sourceLabel(item) {
-    if (item.source === 'live') return 'Live';
-    if (item.source === 'pack') return 'Live pack';
-    if (item.source === 'party') return 'Accepted in Party';
-    if (item.source === 'party-related') return 'Accepted under another rule';
-    if (item.source === 'ai') return 'AI suggestion';
-    if (item.source === 'dataset') return 'Daily dataset';
-    if (item.source === 'archive') return 'Archive';
-    if (item.source === 'popularity') return 'Submission count';
-    if (item.source === 'saved') return 'Saved locally';
-    return 'Saved';
+    return ({
+      live: 'Live', pack: 'Live pack', party: 'Accepted in Party', 'party-related': 'Accepted under another rule',
+      ai: 'AI guess', dataset: 'Daily dataset', archive: 'Archive', popularity: 'Played today'
+    })[item.source] ?? 'Saved';
+  }
+
+  function isDoubtful(item) {
+    return item.score === null && item.count !== null && item.count < 5;
   }
 
   function sortAnswers(items) {
     const list = [...items];
     const order = state.prefs.order;
     const alpha = (a, b) => a.answer.localeCompare(b.answer);
+    // Between equals, real words come before entries that start with a digit or symbol.
+    const readable = (a, b) => Number(/^\p{L}/u.test(b.answer)) - Number(/^\p{L}/u.test(a.answer)) || alpha(a, b);
     if (order === 'alpha') return list.sort(alpha);
     if (order === 'reverse') return list.sort((a, b) => alpha(b, a));
     if (order === 'short' || order === 'long') return list.sort((a, b) => (order === 'short' ? 1 : -1) * (a.answer.length - b.answer.length) || alpha(a, b));
@@ -1540,23 +1620,39 @@
       return list.sort((a, b) => a.shuffleRank - b.shuffleRank);
     }
     return list.sort((a, b) => {
-      if (a.score !== null && b.score !== null) return (order === 'common' ? 1 : -1) * (a.score - b.score) || alpha(a, b);
+      if (a.score !== null && b.score !== null) {
+        return (order === 'common' ? 1 : -1) * (a.score - b.score) || (b.count ?? 0) - (a.count ?? 0) || readable(a, b);
+      }
       if (a.score !== null) return -1;
       if (b.score !== null) return 1;
+      // Answers that only a few players typed are often typos or rejects.
+      const doubt = Number(isDoubtful(a)) - Number(isDoubtful(b));
+      if (doubt) return doubt;
       if (a.count !== null && b.count !== null) {
         const countDifference = (order === 'common' ? -1 : 1) * (a.count - b.count);
         if (countDifference) return countDifference;
       } else if (a.count !== null) return -1;
       else if (b.count !== null) return 1;
       const sourceDifference = sourceRank(b.source) - sourceRank(a.source);
-      return sourceDifference || alpha(a, b);
+      return sourceDifference || readable(a, b);
     });
   }
 
   function bestAnswer(items) {
     if (!items.length) return null;
-    const current = items.filter(item => ['live', 'pack', 'popularity'].includes(item.source));
+    // Prefer answers with a known score from the live puzzle, then any scored answer.
+    const current = items.filter(item => item.current && item.score !== null);
     return sortAnswers(current.length ? current : items)[0];
+  }
+
+  function visibleAnswers(row) {
+    const party = state.current?.kind === 'party' ? state.current.party : null;
+    if (!party) return row.answers;
+    const missed = state.misses.get(questionKey(row.question));
+    return row.answers.filter(item => {
+      const id = answerKey(item.answer);
+      return !party.used.has(id) && !missed?.has(id);
+    });
   }
 
   function answerInput() {
@@ -1568,6 +1664,31 @@
     const prompts = [...document.querySelectorAll('.ds-card .prompt')]
       .filter(item => item.getClientRects().length && item.textContent.trim());
     return prompts.length === 1 ? questionKey(prompts[0].textContent) : null;
+  }
+
+  function fillTarget(row) {
+    const input = answerInput();
+    const current = context();
+    if (!input || !current || current.key !== state.current?.key || row.contextKey !== current.key) return null;
+    if (current.kind !== 'party') {
+      const active = activePrompt();
+      if (active && active !== questionKey(row.question)) return null;
+    } else if (current.party?.phase !== 'round') {
+      return null;
+    }
+    return input;
+  }
+
+  // Fills the box only. Sending the answer is always left to the player.
+  function fillAnswer(answer, row) {
+    const input = fillTarget(row);
+    if (!input) return false;
+    if (input.maxLength > 0 && answer.length > input.maxLength) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, answer);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.focus();
+    return true;
   }
 
   async function copyText(value) {
@@ -1587,198 +1708,221 @@
     }
   }
 
-  function fillAnswer(answer, row) {
-    const input = answerInput();
-    const current = context();
-    if (!input || !current || current.key !== state.current?.key || row.contextKey !== current.key) return;
-    if (current.kind !== 'party') {
-      const active = activePrompt();
-      if (active && active !== questionKey(row.question)) return;
-    } else {
-      const party = current.party;
-      if (!party || party.phase !== 'round' || party.used.has(answerKey(answer))) return;
-    }
-    if (input.maxLength > 0 && answer.length > input.maxLength) return;
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, answer);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    input.focus();
+  // Alt+Enter: fill the top pick, then step through the next ones on repeat.
+  function fillNextAnswer() {
+    const active = activePrompt();
+    const row = state.current?.kind === 'party' ? state.rows[0]
+      : state.rows.find(item => questionKey(item.question) === active);
+    const input = row && fillTarget(row);
+    if (!input) return toast('No answer box is open');
+    const answers = sortAnswers(visibleAnswers(row).filter(item => !state.tier || item.tier === state.tier));
+    const best = bestAnswer(answers);
+    if (!best) return toast('No suggestion for this question');
+    const ordered = [best, ...answers.filter(item => item !== best)];
+    const position = ordered.findIndex(item => answerKey(item.answer) === answerKey(input.value));
+    fillAnswer(ordered[(position + 1) % ordered.length].answer, row);
+  }
+
+  const ICONS = {
+    refresh: '<path d="M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7"/>',
+    popout: '<path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
+    settings: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+    hide: '<path d="M5 12h14"/>',
+    copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
+    logo: '<path d="M17 5c-6-2-12 2-12 8 0 4 3 7 7 7M17 5c2 1 3 3 2 5M9 12h8M10 16h5"/><circle cx="14" cy="8" r="1"/>'
+  };
+
+  function iconSvg(name) {
+    return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+  }
+
+  function el(tag, className = '', text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
   }
 
   function makeButton(label, action, className = '') {
-    const button = document.createElement('button');
+    const button = el('button', className, label);
     button.type = 'button';
-    button.className = className;
-    button.textContent = label;
     button.addEventListener('click', action);
     return button;
   }
 
-  function makeAnswerActions(item, row, compact = false) {
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    const copy = makeButton('Copy', async () => {
-      const ok = await copyText(item.answer);
-      copy.textContent = ok ? 'Copied' : 'Select text to copy';
-      setTimeout(() => { copy.textContent = 'Copy'; }, 1300);
-    });
-    const fill = makeButton(compact ? 'Fill' : 'Fill answer', () => fillAnswer(item.answer, row));
-    fill.dataset.answer = item.answer;
-    fill.dataset.question = row.question;
-    fill.disabled = !answerInput();
-    actions.append(copy, fill);
-    return actions;
+  function copyButton(answer, className, label) {
+    const button = makeButton(label ?? '', async () => {
+      toast(await copyText(answer) ? `Copied ${answer}` : 'Copy was blocked by the browser');
+    }, className);
+    if (!label) {
+      button.innerHTML = iconSvg('copy');
+      button.setAttribute('aria-label', `Copy ${answer}`);
+      button.title = 'Copy';
+    }
+    return button;
   }
 
-  function renderDiagnostics() {
-    const list = state.panel.querySelector('#diagnostic-list');
-    list.replaceChildren();
-    const messages = state.diagnostics.length ? state.diagnostics : ['No issues reported in this session.'];
-    for (const message of messages) {
-      const line = document.createElement('li');
-      line.textContent = message;
-      list.append(line);
+  function toast(message) {
+    if (!state.panel) return;
+    const node = state.panel.querySelector('#toast');
+    node.textContent = message;
+    node.hidden = false;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => { node.hidden = true; }, 1600);
+  }
+
+  function answerDetail(item) {
+    const parts = [];
+    if (item.score !== null) parts.push(`${item.score} pts`);
+    if (item.count !== null) parts.push(`picked ${item.count.toLocaleString()}×`);
+    parts.push(sourceLabel(item));
+    return parts.join(' · ');
+  }
+
+  function renderTopPick(item, row) {
+    const box = el('div', 'top');
+    box.dataset.tier = item.tier;
+    const head = el('div', 'top-head');
+    head.append(el('span', 'answer-text', item.answer));
+    if (item.tier) head.append(el('span', 'chip', TIER_NAMES.get(item.tier) ?? item.tier));
+    const actions = el('div', 'actions');
+    const fill = makeButton('Fill', () => fillAnswer(item.answer, row), 'primary fill');
+    fill.dataset.answer = item.answer;
+    fill.dataset.question = row.question;
+    actions.append(fill, copyButton(item.answer, '', 'Copy'));
+    box.append(head, el('div', 'detail', answerDetail(item)), actions);
+    return box;
+  }
+
+  function renderAnswerRow(item, row) {
+    const line = el('div', 'line');
+    line.dataset.tier = item.tier;
+    const use = makeButton('', async () => {
+      if (fillAnswer(item.answer, row)) return;
+      toast(await copyText(item.answer) ? `Copied ${item.answer}` : 'Copy was blocked by the browser');
+    }, 'use');
+    use.title = `${answerDetail(item)}. Click to fill, or copy when no box is open.`;
+    const value = item.score !== null ? `${item.score}` : item.count !== null ? `${item.count.toLocaleString()}×` : item.source === 'ai' ? 'AI' : '';
+    use.append(el('span', 'dot'), el('span', 'name', item.answer), el('span', 'value', value));
+    line.append(use, copyButton(item.answer, 'icon small'));
+    return line;
+  }
+
+  function renderCard(row) {
+    const isParty = state.current?.kind === 'party';
+    const term = state.filter.toLowerCase();
+    let answers = sortAnswers(visibleAnswers(row));
+    if (term && !row.question.toLowerCase().includes(term)) {
+      answers = answers.filter(item => item.answer.toLowerCase().includes(term));
+      if (!answers.length) return null;
+    }
+    if (state.tier) {
+      answers = answers.filter(item => item.tier === state.tier);
+      if (!answers.length) return null;
+    }
+
+    const key = questionKey(row.question);
+    const card = el('article', 'card');
+    card.dataset.question = key;
+    const heading = el('div', 'card-head');
+    if (!isParty) heading.append(el('span', 'number', String(row.index + 1)));
+    heading.append(el('p', 'question', row.question));
+    card.append(heading);
+
+    const best = bestAnswer(answers);
+    if (best) card.append(renderTopPick(best, row));
+    else card.append(el('p', 'empty', row.loading ? 'Searching…' : 'No answer found in any source yet.'));
+
+    const rest = answers.filter(item => item !== best);
+    const open = isParty || state.expanded.has(key);
+    if (rest.length && !isParty) {
+      card.append(makeButton(open ? 'Hide other answers' : `${rest.length.toLocaleString()} more`, () => {
+        if (open) state.expanded.delete(key);
+        else state.expanded.add(key);
+        renderList();
+      }, 'link'));
+    }
+    if (rest.length && open) {
+      const limit = state.shown.get(key) ?? (isParty ? 30 : 10);
+      const list = el('div', 'lines');
+      for (const item of rest.slice(0, limit)) list.append(renderAnswerRow(item, row));
+      card.append(list);
+      if (rest.length > limit) {
+        card.append(makeButton(`Show more (${(rest.length - limit).toLocaleString()} left)`, () => {
+          state.shown.set(key, limit + 50);
+          renderList();
+        }, 'link'));
+      }
+    }
+    if (state.groq.apiKey && state.groq.available) {
+      card.append(makeButton(row.answers.some(item => item.source === 'ai') ? 'Ask Groq for more' : 'Ask Groq', () => {
+        const current = context();
+        if (current) generateAiForRow(row, current, state.loadId, true);
+      }, 'link ai'));
+    }
+    if (row.loading) card.append(el('div', 'progress'));
+    if (row.note) card.append(el('p', 'note', row.note));
+    return card;
+  }
+
+  function renderTiers() {
+    const counts = new Map();
+    for (const row of state.rows) {
+      for (const item of visibleAnswers(row)) if (item.tier) counts.set(item.tier, (counts.get(item.tier) ?? 0) + 1);
+    }
+    if (state.tier && !counts.has(state.tier)) state.tier = '';
+    const bar = state.panel.querySelector('#tiers');
+    bar.replaceChildren();
+    bar.hidden = counts.size < 2;
+    if (bar.hidden) return;
+    for (const tier of ['', ...TIER_NAMES.keys()]) {
+      if (tier && !counts.has(tier)) continue;
+      const label = tier ? `${TIER_NAMES.get(tier)} ${counts.get(tier).toLocaleString()}` : 'All';
+      const button = makeButton(label, () => { state.tier = tier; renderList(); }, 'tier');
+      button.dataset.tier = tier;
+      button.setAttribute('aria-pressed', String(state.tier === tier));
+      bar.append(button);
     }
   }
 
   function renderList() {
+    if (!state.panel) return;
+    renderTiers();
     const list = state.panel.querySelector('#answer-list');
-    list.replaceChildren();
-    const filter = state.filter.toLowerCase();
-    for (const row of state.rows) {
-      const haystack = `${row.question} ${row.answers.map(item => item.answer).join(' ')}`.toLowerCase();
-      if (filter && !haystack.includes(filter)) continue;
-      const card = document.createElement('article');
-      card.className = 'question-card';
-      const heading = document.createElement('div');
-      heading.className = 'question-heading';
-      const question = document.createElement('p');
-      question.className = 'question';
-      question.textContent = row.question;
-      const index = document.createElement('span');
-      index.className = 'index';
-      index.textContent = String(row.index + 1).padStart(2, '0');
-      heading.append(index, question);
-      card.append(heading);
-      const answers = sortAnswers(row.answers);
-      const best = bestAnswer(answers);
-      if (best) {
-        const main = document.createElement('div');
-        main.className = 'best-answer';
-        const answer = document.createElement('div');
-        answer.className = 'answer-text';
-        answer.textContent = best.answer;
-        const meta = document.createElement('div');
-        meta.className = 'answer-meta';
-        const source = document.createElement('span');
-        source.className = `source source-${best.source}`;
-        source.textContent = sourceLabel(best);
-        const score = document.createElement('span');
-        score.className = 'score';
-        score.textContent = best.score !== null ? `${best.score} pts${best.tier ? ` | ${TIER_NAMES.get(best.tier) ?? best.tier}` : ''}`
-          : best.count !== null ? `${best.count.toLocaleString()} submissions` : (best.date || '');
-        meta.append(source, score);
-        main.append(answer, meta, makeAnswerActions(best, row));
-        card.append(main);
-        if (answers.length > 1) {
-          const details = document.createElement('details');
-          details.className = 'alternatives';
-          const summary = document.createElement('summary');
-          summary.textContent = `Other answers (${answers.length - 1})`;
-          details.append(summary);
-          const groups = new Map();
-          for (const item of answers.filter(item => answerKey(item.answer) !== answerKey(best.answer))) {
-            const groupKey = item.tier || (item.count !== null ? 'popularity' : 'other');
-            if (!groups.has(groupKey)) groups.set(groupKey, []);
-            groups.get(groupKey).push(item);
-          }
-          for (const [tier, items] of groups) {
-            const group = document.createElement('details');
-            group.className = 'tier-group';
-            const groupTitle = document.createElement('summary');
-            const label = tier === 'popularity' ? 'Submission counts' : tier === 'other' ? 'Other answers' : (TIER_NAMES.get(tier) ?? tier);
-            groupTitle.textContent = `${label} (${items.length})`;
-            group.append(groupTitle);
-            const entries = document.createElement('div');
-            entries.className = 'tier-entries';
-            const more = makeButton('Show more', () => appendNext(20), 'show-more');
-            let shown = 0;
-            function appendNext(amount) {
-              const stop = Math.min(shown + amount, items.length);
-              for (; shown < stop; shown++) {
-                const item = items[shown];
-                const line = document.createElement('div');
-                line.className = 'alternative';
-                const text = document.createElement('div');
-                text.className = 'alternative-text';
-                const name = document.createElement('span');
-                name.textContent = item.answer;
-                const info = document.createElement('small');
-                info.textContent = item.score !== null ? `${item.score} pts | ${sourceLabel(item)}`
-                  : item.count !== null ? `${item.count.toLocaleString()} submissions | ${sourceLabel(item)}` : sourceLabel(item);
-                text.append(name, info);
-                line.append(text, makeAnswerActions(item, row, true));
-                entries.append(line);
-              }
-              more.hidden = shown >= items.length;
-            }
-            group.append(entries, more);
-            appendNext(4);
-            if (!details.querySelector('.tier-group')) group.open = true;
-            details.append(group);
-          }
-          card.append(details);
-        }
-      } else {
-        const empty = document.createElement('p');
-        empty.className = 'empty-answer';
-        empty.textContent = row.loading ? 'Searching saved answers and archives...' : 'No answer found in the available sources.';
-        card.append(empty);
-      }
-      if (state.groq.apiKey && state.groq.available) {
-        const aiButton = makeButton(row.answers.some(item => item.source === 'ai') ? 'Generate more with Groq' : 'Generate with Groq', () => {
-          const current = context();
-          if (current) generateAiForRow(row, current, state.loadId, true);
-        }, 'ai-generate');
-        card.append(aiButton);
-      }
-      if (row.note) {
-        const note = document.createElement('p');
-        note.className = 'row-note';
-        note.textContent = row.note;
-        card.append(note);
-      }
-      if (row.loading) {
-        const loading = document.createElement('span');
-        loading.className = 'loading-dot';
-        loading.textContent = 'Checking history';
-        card.append(loading);
-      }
-      list.append(card);
-    }
-    if (!list.children.length) {
-      const empty = document.createElement('p');
-      empty.className = 'empty-answer';
-      empty.textContent = filter ? 'Nothing matches that filter.' : 'No questions to show yet.';
-      list.append(empty);
-    }
+    const cards = state.rows.map(renderCard).filter(Boolean);
+    list.replaceChildren(...cards);
+    if (!cards.length && state.rows.length) list.append(el('p', 'empty', 'Nothing matches that filter.'));
+    updateButtons();
   }
 
-  function setStatus(message) {
+  function renderDiagnostics() {
+    const list = state.panel.querySelector('#diagnostic-list');
+    const messages = state.diagnostics.length ? state.diagnostics : ['No issues reported in this session.'];
+    list.replaceChildren(...messages.map(message => el('li', '', message)));
+    state.panel.querySelector('#cache-summary').textContent =
+      `${state.db.size.toLocaleString()} questions and ${state.dbAnswerCount.toLocaleString()} answers from your games are saved in this browser.`;
+  }
+
+  function setStatus(message, tone = 'ready') {
+    state.status = { message, tone };
+    renderStatus();
+  }
+
+  function renderStatus() {
     if (!state.panel) return;
-    state.panel.querySelector('#status').textContent = message;
+    const panel = state.panel.querySelector('#panel');
+    const myTurn = state.current?.kind === 'party' && Boolean(state.current.party?.myTurn);
+    panel.dataset.turn = String(myTurn);
+    state.panel.querySelector('#open').dataset.turn = String(myTurn);
+    state.panel.querySelector('#status').textContent = myTurn ? 'Your turn. Alt+Enter fills the top pick.' : state.status.message;
+    state.panel.querySelector('#dot').dataset.tone = state.status.tone;
   }
 
   function render() {
     if (!state.panel) return;
     renderList();
     renderDiagnostics();
-    const answered = state.rows.filter(row => row.answers.length).length;
-    const searching = state.rows.filter(row => row.loading).length;
-    state.panel.querySelector('#count').textContent = state.rows.length
-      ? `${answered}/${state.rows.length} questions have suggestions${searching ? ` | ${searching} searching` : ''}`
-      : '';
-    state.panel.querySelector('#cache-summary').textContent = `${state.db.size.toLocaleString()} questions and ${state.dbAnswerCount.toLocaleString()} answers saved in this browser.`;
+    renderStatus();
   }
 
   async function loadDaily(current, loadId) {
@@ -1822,15 +1966,16 @@
     state.current = current;
     if (unmatched) addDiagnostic(`${unmatched} Daily Dive question(s) did not match the live response and will be checked separately.`);
     scheduleStoreSave();
+    setStatus(`${puzzle.date} · ${state.rows.filter(row => row.answers.length).length} of ${state.rows.length} answered`);
     render();
     const missing = state.rows.filter(row => !row.answers.some(item => ['live', 'popularity'].includes(item.source)));
     if (missing.length) {
-      setStatus(`${puzzle.date} | Recovering ${missing.length} unanswered question${missing.length === 1 ? '' : 's'}...`);
+      setStatus(`${puzzle.date} · Recovering ${missing.length} unanswered question${missing.length === 1 ? '' : 's'}…`, 'busy');
       await Promise.all(missing.map(row => recoverQuestion(row, current, loadId)));
     }
     if (loadId === state.loadId) {
       const finalCount = state.rows.filter(row => row.answers.length).length;
-      setStatus(`${puzzle.date} | ${finalCount} of ${state.rows.length} questions have suggestions.`);
+      setStatus(`${puzzle.date} · ${finalCount} of ${state.rows.length} answered`);
     }
   }
 
@@ -1838,14 +1983,14 @@
     if (!current.game) {
       state.current = current;
       state.rows = [];
-      setStatus('Open a puzzle in this pack. The helper will detect it automatically.');
+      setStatus('Open a puzzle in this pack to see its answers.', 'idle');
       render();
       return;
     }
     const base = `${current.api ?? `/api/packs/${current.id}`}/${current.game}`;
     let puzzle;
     if (current.observed) {
-      const result = await current.observed.result;
+      const result = current.observed;
       if (result.status < 200 || result.status >= 300) throw new Error(`Puzzle request failed with HTTP ${result.status || 'network error'}.`);
       puzzle = result.data;
     } else {
@@ -1879,502 +2024,155 @@
     const missing = state.rows.filter(row => !row.answers.some(item => item.source === 'pack'));
     if (missing.length) await Promise.all(missing.map(row => recoverQuestion(row, current, loadId)));
     if (loadId === state.loadId) {
-      setStatus(`${current.name} #${current.game} | ${state.rows.filter(row => row.answers.length).length}/${state.rows.length} questions have suggestions.`);
+      setStatus(`${current.name} #${current.game} · ${state.rows.filter(row => row.answers.length).length} of ${state.rows.length} answered`);
     }
+  }
+
+  // Fetch the shared sources while waiting in the lobby so the first category is instant.
+  function warmUp() {
+    Promise.allSettled([syncDailyDataset({ silent: true }), syncArchiveIndex(), syncPublicPackSheets()]);
+  }
+
+  function partySummary(count) {
+    return count ? `${count.toLocaleString()} unused answer${count === 1 ? '' : 's'}` : 'No saved or historical answers for this category';
   }
 
   async function loadParty(current, loadId) {
     const party = current.party;
     state.current = current;
-    if (!party || ['connecting', 'syncing', 'disconnected'].includes(party.phase)) {
+    if (!party?.category) {
       state.rows = [];
-      setStatus(party?.phase === 'syncing' ? 'Waiting for a complete room update.' : party?.phase === 'disconnected' ? 'Room connection closed. Waiting for Krillion to reconnect.' : 'Join a room and start a round.');
+      setStatus(party ? 'Waiting for the next category.' : 'Create or join a room to get suggestions.', 'idle');
       render();
-      return;
-    }
-    if (party.phase !== 'round' || !party.category) {
-      state.rows = [];
-      setStatus('Waiting for the next Puffer Party category.');
-      render();
+      warmUp();
       return;
     }
 
     const lookup = partyRuleLookup(party.category.text);
-    const indexed = state.archiveIndex.get(lookup.base);
-    const indexedSamples = recordsFromList(indexed?.sample, 'archive', indexed?.date);
-    if (indexedSamples.length) mergeAnswers(lookup.base, indexedSamples);
-
-    const row = { index: 0, question: party.category.text, answers: [], allAnswers: [], loading: true,
-      note: 'Checking saved answers and historical sources.', contextKey: current.key, lastPartyComplete: party.complete };
+    const row = { index: 0, question: party.category.text, answers: [], loading: true, note: '', contextKey: current.key };
     state.rows = [row];
-    const stillCurrent = () => loadId === state.loadId && context()?.key === current.key;
-    const latestParty = () => state.party?.code === current.code ? state.party : party;
-    const refreshSuggestions = () => {
-      const own = combineAnswers(cachedAnswers(lookup.key), cachedAnswers(lookup.base),
+    const stillCurrent = () => loadId === state.loadId;
+    let indexedSamples = [];
+    const refresh = () => {
+      if (!stillCurrent()) return;
+      const own = combineAnswers(row.answers, cachedAnswers(lookup.key), cachedAnswers(lookup.base),
         fullAnswersFor(lookup.key), fullAnswersFor(lookup.base), relatedPartyAnswers(lookup), indexedSamples);
-      row.allAnswers = own;
-      const latest = latestParty();
-      row.answers = own.filter(item => (!lookup.allows || lookup.allows(item.answer)) && !latest.used.has(answerKey(item.answer)));
-      row.contextKey = current.key;
+      row.answers = lookup.allows ? own.filter(item => lookup.allows(item.answer)) : own;
+      setStatus(row.answers.length ? partySummary(visibleAnswers(row).length) : 'Searching…', 'busy');
       render();
-      return row.answers;
     };
+    const useIndex = () => {
+      const entry = state.archiveIndex.get(lookup.base);
+      indexedSamples = recordsFromList(entry?.sample, 'archive', entry?.date);
+      return entry;
+    };
+    useIndex();
+    refresh();
 
-    refreshSuggestions();
-    if (row.answers.length) {
-      row.note = 'Saved answers and indexed archive samples. Checking other sources.';
-      row.loading = true;
-      render();
-    }
-
-    const jobs = [];
-    jobs.push(syncDailyDataset({ silent: true }).catch(error => {
-      addDiagnostic(`Party dataset lookup failed: ${error.message}`);
-    }).then(() => { if (stillCurrent()) refreshSuggestions(); }));
-    jobs.push(syncDailyPopularity().then(() => {
-      if (stillCurrent()) refreshSuggestions();
-    }));
-    if (!lookup.unsupported) {
-      jobs.push(syncLexiconChapter(lookup.base).then(() => {
-        if (stillCurrent()) refreshSuggestions();
-      }));
-    }
-    const learnedPackPath = state.db.get(lookup.base)?.packPath;
-    if (learnedPackPath) {
-      jobs.push(syncSpecificPackSheet(learnedPackPath).then(() => {
-        if (stillCurrent()) refreshSuggestions();
-      }));
-    }
-    jobs.push(syncPublicPackSheets().then(() => {
-      if (stillCurrent()) refreshSuggestions();
-    }).catch(error => addDiagnostic(`Public pack lookup failed: ${error.message}`)));
-    jobs.push((async () => {
-        try {
-          await syncArchiveIndex();
-          if (!stillCurrent()) return;
-          const archiveEntry = state.archiveIndex.get(lookup.base);
-          if (!archiveEntry) return;
-          const samples = recordsFromList(archiveEntry.sample, 'archive', archiveEntry.date);
-          if (samples.length) {
-            rememberFullAnswers(lookup.base, samples);
-            mergeAnswers(lookup.base, samples);
-            scheduleStoreSave();
-            refreshSuggestions();
-            row.note = 'Showing indexed archive samples while checking for the full list.';
-            render();
-          }
-          try {
-            const full = await archiveAnswers(lookup.base, archiveEntry);
-            if (!stillCurrent()) return;
-            if (full.length) {
-              const fullRecords = recordsFromList(full, 'archive', archiveEntry.date);
-              rememberFullAnswers(lookup.base, fullRecords);
-              mergeAnswers(lookup.base, fullRecords);
-              scheduleStoreSave();
-              refreshSuggestions();
-            }
-          } catch (error) {
-            addDiagnostic(`Full Party archive unavailable: ${error.message}`);
-            if (samples.length) row.note = 'Using indexed samples because the full archive could not be loaded.';
-          }
-        } catch (error) {
-          addDiagnostic(`Party archive index unavailable: ${error.message}`);
-        }
-      })());
-
+    const source = (label, task) => task.then(refresh).catch(error => addDiagnostic(`${label}: ${error.message}`));
+    const jobs = [
+      source('Daily dataset', syncDailyDataset({ silent: true })),
+      source('Daily popularity', syncDailyPopularity()),
+      source('Public packs', syncPublicPackSheets()),
+      source('Archive', (async () => {
+        await syncArchiveIndex();
+        if (!stillCurrent()) return;
+        const entry = useIndex();
+        if (!entry) return;
+        refresh();
+        const full = await archiveAnswers(lookup.base, entry);
+        if (!stillCurrent() || !full.length) return;
+        const records = recordsFromList(full, 'archive', entry.date);
+        rememberFullAnswers(lookup.base, records);
+        mergeAnswers(lookup.base, records);
+        scheduleStoreSave();
+      })())
+    ];
+    if (!lookup.unsupported) jobs.push(source('Words & Language', syncLexiconChapter(lookup.base)));
+    const packPath = state.db.get(lookup.base)?.packPath;
+    if (packPath) jobs.push(source('Visited pack', syncSpecificPackSheet(packPath)));
     await Promise.allSettled(jobs);
     if (!stillCurrent()) return;
-    let suggestions = refreshSuggestions();
-    if (!suggestions.length && state.groq.auto && state.groq.apiKey) {
+
+    if (!row.answers.length && state.groq.auto && state.groq.apiKey) {
       await generateAiForRow(row, current, loadId);
       if (!stillCurrent()) return;
-      suggestions = refreshSuggestions();
     }
     row.loading = false;
-    row.note = suggestions.some(item => item.source === 'ai')
-      ? 'AI-generated candidates are included. Verify them before submitting.'
-      : suggestions.length
-        ? 'Historical suggestions and answers previously accepted in Party. Acceptance can differ in this round.'
-        : 'No matching answer was found in the available history. New answers accepted in this room will be saved.';
-    if (lookup.unsupported) row.note = 'This category has an unrecognized restriction. Only exact matches and optional AI suggestions are used.';
-    if (latestParty().complete) row.note = 'The room reports that this category is complete. ' + row.note;
+    if (lookup.unsupported) row.note = 'New kind of rule in this category, so only exact matches are shown.';
+    else if (row.answers.some(item => item.source === 'ai')) row.note = 'AI guesses are included. Check them before sending.';
+    else if (!row.answers.length) row.note = 'Answers accepted in this room will be remembered.';
+    if (party.fromPage) row.note = `Reading the category from the page, so used answers are not filtered. Reload the page to fix that. ${row.note}`;
+    setStatus(partySummary(visibleAnswers(row).length), row.answers.length ? 'ready' : 'idle');
     render();
-    setStatus(suggestions.length
-      ? `${suggestions.length} unused suggestion${suggestions.length === 1 ? '' : 's'} for this category.`
-      : 'No saved or historical answers found for this category.');
   }
 
   async function load(current = context()) {
     const loadId = ++state.loadId;
     state.current = current;
     state.rows = [];
+    state.tier = '';
+    state.expanded.clear();
+    state.shown.clear();
     if (!current) {
-      state.host.hidden = true;
+      if (state.host) state.host.hidden = true;
       return;
     }
     state.host.hidden = false;
-    state.panel.querySelector('#title').textContent = `Krillion Companion | ${current.name ?? 'Puffer Party'}`;
-    state.panel.querySelector('#refresh').disabled = true;
-    setStatus('Loading answers...');
+    state.panel.querySelector('#mode').textContent = current.name;
+    state.panel.querySelector('#refresh').classList.add('spinning');
+    setStatus('Loading answers…', 'busy');
     render();
     try {
       if (current.kind === 'daily') await loadDaily(current, loadId);
       else if (current.kind === 'pack') await loadPack(current, loadId);
-      else if (current.kind === 'party') await loadParty(current, loadId);
+      else await loadParty(current, loadId);
     } catch (error) {
       if (loadId === state.loadId) {
         addDiagnostic(`Load failed: ${error.message}`);
-        setStatus(`${error.message} Use Refresh to try again.`);
+        setStatus(`${error.message} Press refresh to try again.`, 'warn');
         render();
       }
     } finally {
-      if (loadId === state.loadId) state.panel.querySelector('#refresh').disabled = false;
+      if (loadId === state.loadId) state.panel.querySelector('#refresh').classList.remove('spinning');
     }
   }
 
   function renderCurrent() {
     if (!state.panel) return;
     const next = context();
-    if (next?.kind !== 'party' && state.current?.kind !== 'party') return;
-    if (next?.key !== state.current?.key) {
+    if (next?.kind !== 'party') return;
+    if (next.key !== state.current?.key) {
       load(next);
       return;
     }
-    if (next?.kind === 'party' && next.party) {
-      const row = state.rows[0];
-      if (!row) return;
-      const used = next.party.used;
-      const available = (row.allAnswers ?? row.answers).filter(item => !used.has(answerKey(item.answer)));
-      const completionChanged = row.lastPartyComplete !== next.party.complete;
-      if (available.length !== row.answers.length || completionChanged) {
-        row.answers = available;
-        row.lastPartyComplete = next.party.complete;
-        render();
-      }
-      if (!row.loading) setStatus(`${row.answers.length} unused suggestion${row.answers.length === 1 ? '' : 's'} for this category.`);
+    const signature = JSON.stringify([next.party?.phase, next.party?.myTurn, next.party?.used.size,
+      state.misses.get(questionKey(next.party?.category?.text))?.size]);
+    state.current = next;
+    if (signature === state.signature) return;
+    state.signature = signature;
+    const row = state.rows[0];
+    if (row && !row.loading) setStatus(partySummary(visibleAnswers(row).length), row.answers.length ? 'ready' : 'idle');
+    render();
+  }
+
+  function updateButtons() {
+    const input = answerInput();
+    const current = state.current;
+    const active = current?.kind === 'party' ? null : activePrompt();
+    const closed = current?.kind === 'party' && current.party?.phase !== 'round';
+    for (const button of state.panel.querySelectorAll('.fill')) {
+      const wrongPrompt = active && active !== questionKey(button.dataset.question);
+      const tooLong = input?.maxLength > 0 && button.dataset.answer.length > input.maxLength;
+      button.disabled = !input || closed || Boolean(wrongPrompt) || Boolean(tooLong);
+    }
+    for (const card of state.panel.querySelectorAll('.card')) {
+      card.classList.toggle('active', Boolean(active) && card.dataset.question === active);
     }
   }
 
-  function createInterface() {
-    if (!document.body || document.getElementById('krillion-companion-root')) return;
-    const host = document.createElement('aside');
-    host.id = 'krillion-companion-root';
-    host.attachShadow({ mode: 'open' });
-    host.shadowRoot.innerHTML = `
-      <style>
-        :host { all: initial; position: fixed; z-index: 2147483000; top: 14px; right: 14px; color: #e8eef7; font: 13px/1.45 Inter, ui-sans-serif, system-ui, sans-serif; }
-        * { box-sizing: border-box; }
-        [hidden] { display: none !important; }
-        #panel { width: min(400px, calc(100vw - 28px)); max-height: min(76vh, 740px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid #39475a; border-radius: 12px; background: #111820; box-shadow: 0 14px 42px #0009; }
-        header { display: flex; align-items: center; gap: 9px; padding: 12px 13px; border-bottom: 1px solid #2c3945; background: #151e27; cursor: grab; touch-action: none; user-select: none; }
-        header:active { cursor: grabbing; }
-        #brand { min-width: 0; flex: 1; cursor: grab; }
-        #title { display: block; color: #f3eee7; font-size: 13px; font-weight: 700; letter-spacing: .01em; }
-        #version { color: #8293ac; font-size: 10px; }
-        button, select, input { font: inherit; }
-        button { cursor: pointer; color: #e9e6df; border: 1px solid #46515c; border-radius: 7px; background: #222d37; padding: 6px 9px; transition: background .12s, border-color .12s; }
-        button:hover { background: #2c3a45; border-color: #71808d; }
-        button:disabled { cursor: default; opacity: .45; }
-        #hide { width: 30px; height: 30px; padding: 0; font-size: 17px; }
-        #body { min-height: 0; overflow: auto; padding: 11px; }
-        #status { color: #b6c0c8; font-size: 11px; margin: 0 0 10px; }
-        #count { color: #8192aa; font-size: 10px; margin: -4px 0 9px; }
-        .toolbar { display: grid; grid-template-columns: 1fr auto; gap: 7px; margin-bottom: 9px; }
-        #filter { min-width: 0; width: 100%; color: #eee9e1; outline: none; border: 1px solid #3b4750; border-radius: 7px; background: #0d1319; padding: 8px 10px; }
-        #filter:focus { border-color: #a18a67; }
-        select { max-width: 142px; color: #eee9e1; border: 1px solid #3b4750; border-radius: 7px; background: #222c34; padding: 6px; }
-        #answer-list { display: grid; gap: 8px; }
-        .question-card.active { border-color: #8b795d; box-shadow: inset 2px 0 #b69a70; }
-        .question-card { border: 1px solid #303d46; border-radius: 9px; background: #171f26; padding: 11px; }
-        .question-heading { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
-        .index { color: #7891b2; font: 10px ui-monospace, monospace; padding-top: 2px; }
-        .question { color: #c7d3e4; font-size: 12px; font-weight: 600; margin: 0; }
-        .best-answer { display: grid; gap: 7px; }
-        .answer-text { color: #f4eee5; font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
-        .answer-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: #9eafc5; font-size: 10px; }
-        .source { border: 1px solid #46535d; border-radius: 99px; padding: 2px 7px; color: #c3cbd0; background: #202a32; }
-        .source-live, .source-pack { color: #b5d8c1; border-color: #426352; background: #1e3027; }
-        .source-ai { color: #e5c89b; border-color: #6a5740; background: #32291e; }
-        .source-party { color: #e3c5ff; border-color: #594277; background: #2c1e40; }
-        .score { color: #91a4bf; }
-        .actions { display: flex; gap: 6px; }
-        .actions button { font-size: 11px; padding: 5px 9px; }
-        .actions button:last-child { color: #f0e2c8; border-color: #806b4f; background: #3a3024; }
-        .alternatives { margin-top: 7px; border-top: 1px solid #303c44; padding-top: 7px; }
-        .tier-group { margin-top: 7px; padding: 7px 8px; border: 1px solid #303c44; border-radius: 7px; background: #141b21; }
-        .tier-group > summary { color: #c9b38f; }
-        .tier-entries { margin-top: 4px; }
-        .show-more { margin-top: 6px; font-size: 10px; }
-        summary { color: #a9bbd2; cursor: pointer; font-size: 11px; }
-        .alternative { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 0; border-bottom: 1px solid #24344a; }
-        .alternative-text { min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
-        .alternative-text small { color: #8498b3; font-size: 10px; }
-        .alternative .actions { flex: none; }
-        .empty-answer { color: #d4b98b; margin: 3px 0; font-size: 12px; }
-        .row-note { color: #8da0b9; font-size: 10px; margin: 7px 0 0; }
-        .loading-dot { display: inline-block; margin-top: 7px; color: #8cb8ec; font-size: 10px; }
-        #diagnostics, #ai-settings { margin-top: 12px; padding-top: 10px; border-top: 1px solid #2c3945; }
-        #ai-settings summary { color: #cdb995; }
-        #ai-settings p { color: #87949e; font-size: 10px; margin: 7px 0; }
-        .ai-field { display: grid; gap: 4px; margin: 8px 0; color: #b1bbc2; font-size: 10px; }
-        .ai-field input { min-width: 0; color: #eee9e1; border: 1px solid #3b4750; border-radius: 7px; background: #0d1319; padding: 8px 9px; }
-        .ai-toggle { display: flex; align-items: center; gap: 7px; color: #b1bbc2; font-size: 10px; margin: 9px 0; }
-        .ai-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-        .ai-generate { margin-top: 8px; font-size: 10px; }
-        #ai-status { min-height: 13px; }
-        #diagnostics summary { color: #9aacc4; }
-        #cache-summary { color: #8498b3; font-size: 10px; margin: 8px 0; }
-        #clear-cache { font-size: 10px; padding: 5px 8px; }
-        #diagnostic-list { max-height: 145px; overflow: auto; padding: 7px 0 0 16px; color: #8395ae; font: 10px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; }
-        footer { display: flex; justify-content: space-between; gap: 8px; padding: 9px 12px; color: #7d8992; border-top: 1px solid #2c3945; font-size: 9px; background: #151e27; }
-        footer a { color: #b6a17e; text-decoration: none; }
-        #open { color: #e8eef7; border: 1px solid #344761; border-radius: 99px; background: #101827; padding: 9px 12px; box-shadow: 0 8px 25px #0008; cursor: grab; touch-action: none; user-select: none; }
-        #open:active { cursor: grabbing; }
-        button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #b79b70; outline-offset: 2px; }
-        @media (max-width: 480px) { :host { top: 8px; right: 8px; } #panel { max-height: 78vh; } }
-      </style>
-      <button id="open" type="button" title="Drag to move, click to open" hidden>Krillion Companion</button>
-      <section id="panel" aria-label="Krillion Companion">
-        <header>
-          <div id="brand" title="Drag here to move"><strong id="title">Krillion Companion</strong><span id="version">v${VERSION} | by ullamua</span></div>
-          <button id="detach" type="button" title="Move the helper to a separate window">Detach</button>
-          <button id="refresh" type="button">Refresh</button>
-          <button id="hide" type="button" aria-label="Minimize">-</button>
-        </header>
-        <div id="body">
-          <p id="status" role="status">Waiting for Krillion...</p>
-          <p id="count"></p>
-          <div class="toolbar">
-            <input id="filter" type="search" placeholder="Filter questions and answers" aria-label="Filter questions and answers">
-            <select id="order" aria-label="Answer order">
-              <option value="rare">Rarest first</option>
-              <option value="common">Common first</option>
-              <option value="alpha">A to Z</option>
-              <option value="reverse">Z to A</option>
-              <option value="short">Shortest</option>
-              <option value="long">Longest</option>
-              <option value="shuffle">Shuffle</option>
-            </select>
-            <button id="reshuffle" type="button" hidden>Shuffle again</button>
-          </div>
-          <div id="answer-list"></div>
-          <details id="ai-settings"><summary>AI suggestions (optional)</summary>
-            <p>Most users can ignore this. Add your own Groq API key only if you want AI-generated suggestions when the answer database has nothing useful. Groq usage may count against your account limits or billing.</p>
-            <label class="ai-field">Groq API key<input id="groq-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste key, then save"></label>
-            <label class="ai-field">Model ID<input id="groq-model" type="text" spellcheck="false" value="${DEFAULT_GROQ_MODEL}"></label>
-            <label class="ai-toggle"><input id="groq-auto" type="checkbox"> Automatically ask Groq when all answer sources fail</label>
-            <div class="ai-actions"><button id="groq-save" type="button">Save</button><button id="groq-test" type="button">Test connection</button><button id="groq-remove" type="button">Remove key</button></div>
-            <p id="ai-status">Groq is off. The rest of Companion works without it.</p>
-            <p>Your key stays in this browser's userscript-manager storage, not in Krillion's site storage. This is still browser-side storage, not a secure vault. Prompts go directly to Groq when used. Use a key with limits and never share or commit it.</p>
-          </details>
-          <details id="diagnostics"><summary>Diagnostics and source activity</summary><p id="cache-summary"></p><button id="clear-cache" type="button">Clear local answer cache</button><ol id="diagnostic-list"></ol></details>
-        </div>
-        <footer><span>Local cache | no account access</span><a href="https://github.com/StruggleYang/krillion-dataset" target="_blank" rel="noopener noreferrer">History data: CC BY 4.0</a><a href="https://github.com/ullamua/krillion-companion" target="_blank" rel="noopener noreferrer">Project</a></footer>
-      </section>`;
-    document.body.append(host);
-    state.host = host;
-    state.panel = host.shadowRoot;
-    const root = state.panel;
-    const clampPosition = (x, y) => {
-      const view = host.ownerDocument.defaultView ?? window;
-      const rect = host.getBoundingClientRect();
-      const width = rect.width || 400;
-      const height = rect.height || 40;
-      return {
-        x: Math.max(0, Math.min(x, Math.max(0, view.innerWidth - width))),
-        y: Math.max(0, Math.min(y, Math.max(0, view.innerHeight - Math.min(height, view.innerHeight))))
-      };
-    };
-    const applyPosition = (x, y, save = false) => {
-      const position = clampPosition(x, y);
-      host.style.left = `${position.x}px`;
-      host.style.top = `${position.y}px`;
-      host.style.right = 'auto';
-      host.style.bottom = 'auto';
-      if (save) {
-        try { localStorage.setItem(PANEL_POSITION_KEY, JSON.stringify(position)); }
-        catch { addDiagnostic('Panel position could not be saved.'); }
-      }
-    };
-    try {
-      const savedPosition = JSON.parse(localStorage.getItem(PANEL_POSITION_KEY) || 'null');
-      if (Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y)) {
-        requestAnimationFrame(() => applyPosition(savedPosition.x, savedPosition.y));
-      }
-    } catch { /* The default position is fine. */ }
-    const beginDrag = (event, minimized = false) => {
-      if (event.button !== 0 || (event.target.closest('button, input, select, a, summary') && !minimized)) return;
-      const view = host.ownerDocument.defaultView ?? window;
-      const rect = host.getBoundingClientRect();
-      const startX = event.clientX;
-      const startY = event.clientY;
-      const originX = rect.left;
-      const originY = rect.top;
-      let moved = false;
-      if (!minimized) event.preventDefault();
-      const onMove = moveEvent => {
-        const dx = moveEvent.clientX - startX;
-        const dy = moveEvent.clientY - startY;
-        if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
-        if (moved) applyPosition(originX + dx, originY + dy);
-      };
-      const onEnd = () => {
-        view.removeEventListener('pointermove', onMove);
-        view.removeEventListener('pointerup', onEnd);
-        view.removeEventListener('pointercancel', onEnd);
-        if (moved) {
-          const current = host.getBoundingClientRect();
-          applyPosition(current.left, current.top, true);
-          if (minimized) {
-            state.suppressOpenClick = true;
-            setTimeout(() => { state.suppressOpenClick = false; }, 250);
-          }
-        }
-      };
-      view.addEventListener('pointermove', onMove);
-      view.addEventListener('pointerup', onEnd, { once: true });
-      view.addEventListener('pointercancel', onEnd, { once: true });
-    };
-    root.querySelector('header').addEventListener('pointerdown', event => beginDrag(event, false));
-    root.querySelector('#open').addEventListener('pointerdown', event => beginDrag(event, true));
-    (host.ownerDocument.defaultView ?? window).addEventListener('resize', () => {
-      const rect = host.getBoundingClientRect();
-      applyPosition(rect.left, rect.top, true);
-    });
-    const attachPanel = closePopup => {
-      const popup = state.popup;
-      state.popup = null;
-      state.originDocument.body.append(host);
-      root.querySelector('#detach').textContent = 'Detach';
-      if (closePopup && popup && !popup.closed) popup.close();
-      updateActive();
-    };
-    root.querySelector('#detach').addEventListener('click', () => {
-      if (state.popup) return attachPanel(true);
-      let popup;
-      try {
-        popup = window.open('', '_blank', 'popup,width=410,height=760,resizable=yes,scrollbars=yes');
-        if (!popup || popup.closed) throw new Error('Popup was blocked');
-        popup.opener = null;
-        popup.document.title = 'Krillion Companion';
-        popup.document.body.style.cssText = 'margin:0;background:#101827';
-        state.popup = popup;
-        popup.document.body.append(host);
-        root.querySelector('#detach').textContent = 'Attach';
-        popup.addEventListener('pagehide', () => {
-          if (state.popup === popup) attachPanel(false);
-        }, { once: true });
-      } catch (error) {
-        popup?.close();
-        addDiagnostic(`Could not detach the panel: ${error.message}`);
-        renderDiagnostics();
-      }
-    });
-    window.addEventListener('pagehide', () => {
-      if (state.popup) attachPanel(true);
-    }, { once: true });
-    root.querySelector('#hide').addEventListener('click', () => {
-      root.querySelector('#panel').hidden = true;
-      root.querySelector('#open').hidden = false;
-    });
-    root.querySelector('#open').addEventListener('click', event => {
-      if (state.suppressOpenClick) {
-        event.preventDefault();
-        state.suppressOpenClick = false;
-        return;
-      }
-      root.querySelector('#panel').hidden = false;
-      root.querySelector('#open').hidden = true;
-    });
-    root.querySelector('#refresh').addEventListener('click', () => load(context()));
-    root.querySelector('#clear-cache').addEventListener('click', () => {
-      if (!confirm('Clear saved answers and the downloaded archive index from this browser?')) return;
-      state.db.clear();
-      state.dbAnswerCount = 0;
-      state.archiveIndex.clear();
-      state.fullAnswers.clear();
-      state.requestCache.clear();
-      state.meta = { historyFetchedAt: 0, archiveFetchedAt: 0 };
-      state.historyRetryAt = 0;
-      state.archiveRetryAt = 0;
-      state.dailyPopularityRetryAt = 0;
-      state.publicPackRetryAt = 0;
-      state.lexiconLoaded.clear();
-      state.specificPackRetryAt.clear();
-      localStorage.removeItem(DB_KEY);
-      localStorage.removeItem(ARCHIVE_CACHE_KEY);
-      localStorage.removeItem('krillion-helper:answer-history:v1');
-      localStorage.removeItem('krillion-helper:archive-index:v1');
-      localStorage.removeItem('krillion-helper:party-answers:v1');
-      addDiagnostic('Local answer cache cleared.');
-      load(context());
-    });
-    root.querySelector('#filter').addEventListener('input', event => {
-      state.filter = event.target.value.trim();
-      renderList();
-    });
-    root.querySelector('#order').value = state.prefs.order;
-    root.querySelector('#reshuffle').hidden = state.prefs.order !== 'shuffle';
-    root.querySelector('#order').addEventListener('change', event => {
-      state.prefs.order = event.target.value;
-      if (state.prefs.order === 'shuffle') state.shuffleRanks.clear();
-      root.querySelector('#reshuffle').hidden = state.prefs.order !== 'shuffle';
-      savePreferences();
-      renderList();
-    });
-    root.querySelector('#reshuffle').addEventListener('click', () => {
-      state.shuffleRanks.clear();
-      renderList();
-    });
-    root.querySelector('#groq-model').value = state.groq.model;
-    root.querySelector('#groq-auto').checked = state.groq.auto;
-    root.querySelector('#ai-status').textContent = !state.groq.available
-      ? 'Groq needs Tampermonkey or Violentmonkey with storage and cross-site request support.'
-      : state.groq.apiKey ? `Key saved | ${state.groq.model}` : 'Groq is off. Companion works normally without an API key.';
-    root.querySelector('#groq-save').addEventListener('click', () => {
-      const keyField = root.querySelector('#groq-key');
-      try {
-        saveGroqSettings(keyField.value, root.querySelector('#groq-model').value, root.querySelector('#groq-auto').checked);
-        keyField.value = '';
-        root.querySelector('#ai-status').textContent = state.groq.apiKey
-          ? `Saved | ${state.groq.model}` : 'Enter a key to enable Groq.';
-        renderList();
-      } catch (error) { root.querySelector('#ai-status').textContent = error.message; }
-    });
-    root.querySelector('#groq-test').addEventListener('click', async () => {
-      const keyField = root.querySelector('#groq-key');
-      const status = root.querySelector('#ai-status');
-      if (keyField.value.trim()) {
-        try { saveGroqSettings(keyField.value, root.querySelector('#groq-model').value, root.querySelector('#groq-auto').checked); }
-        catch (error) { status.textContent = error.message; return; }
-        keyField.value = '';
-      }
-      if (!state.groq.apiKey) { status.textContent = 'Save a Groq API key first.'; return; }
-      status.textContent = 'Testing Groq connection...';
-      root.querySelector('#groq-test').disabled = true;
-      try {
-        await testGroqConnection();
-        status.textContent = `Connected | ${state.groq.model}`;
-        addDiagnostic(`Groq connection verified with ${state.groq.model}.`);
-      } catch (error) {
-        status.textContent = error.message;
-        addDiagnostic(`Groq connection test failed: ${error.message}`);
-      } finally { root.querySelector('#groq-test').disabled = false; renderDiagnostics(); }
-    });
-    root.querySelector('#groq-remove').addEventListener('click', () => {
-      const removed = removeGroqSettings();
-      root.querySelector('#groq-key').value = '';
-      root.querySelector('#groq-auto').checked = false;
-      root.querySelector('#ai-status').textContent = removed
-        ? 'Groq settings removed.'
-        : 'This userscript manager does not allow removing stored settings here.';
-      renderList();
-    });
-    return host;
-  }
-
   function updateActive() {
-    if (!state.host || !state.panel) return;
+    if (!state.host) return;
     const current = context();
     if (!current) {
       state.host.hidden = true;
@@ -2382,52 +2180,403 @@
     }
     state.host.hidden = false;
     if (current.key !== state.current?.key) load(current);
+    else if (current.kind === 'party') renderCurrent();
     else if (current.kind === 'daily' && state.dailyResetsAt && Date.now() >= state.dailyResetsAt && Date.now() >= state.dailyRefreshDue) {
       state.dailyRefreshDue = Date.now() + 60000;
-      setStatus('Daily reset reached. Checking for the next puzzle...');
+      setStatus('Daily reset reached. Checking for the next puzzle…', 'busy');
       load(current);
     }
-    const input = answerInput();
-    const active = current.kind === 'party' ? null : activePrompt();
-    for (const button of state.panel.querySelectorAll('.actions button:last-child')) {
-      const party = current.kind === 'party' ? current.party : null;
-      const used = party?.used.has(answerKey(button.dataset.answer));
-      const wrongPrompt = active && active !== questionKey(button.dataset.question);
-      const tooLong = input?.maxLength > 0 && button.dataset.answer.length > input.maxLength;
-      button.disabled = !input || Boolean(used) || Boolean(wrongPrompt) || Boolean(tooLong) ||
-        (current.kind === 'party' && (!party || party.phase !== 'round'));
-    }
-    const promptCards = [...document.querySelectorAll('.ds-card')]
-      .filter(card => card.getClientRects().length)
-      .map(card => questionKey(card.textContent));
-    for (const card of state.panel.querySelectorAll('.question-card')) {
-      const q = questionKey(card.querySelector('.question')?.textContent);
-      card.classList.toggle('active', Boolean(active && active === q) || (!active && promptCards.some(text => text.includes(q))));
-    }
+    updateButtons();
+  }
+
+  const STYLES = `
+    :host { all: initial; position: fixed; z-index: 2147483000; top: 14px; right: 14px; color: #e9f1f8; font: 13px/1.45 Inter, ui-sans-serif, system-ui, sans-serif; color-scheme: dark; }
+    * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: #2b4560 transparent; }
+    [hidden] { display: none !important; }
+    #panel { width: min(360px, calc(100vw - 28px)); max-height: min(78vh, 720px); display: flex; flex-direction: column; overflow: hidden; background: #0b1521; border: 1px solid #21374d; border-radius: 16px; box-shadow: 0 18px 50px #000a, 0 0 0 1px #0006; }
+    #panel[data-turn="true"] { border-color: #ff6b8b; animation: turn 1.1s ease-in-out infinite; }
+    @keyframes turn { 50% { box-shadow: 0 0 0 3px #ff6b8b66, 0 18px 50px #000a; } }
+    header { display: flex; align-items: center; gap: 4px; padding: 11px 10px 9px 12px; cursor: grab; touch-action: none; user-select: none; }
+    header:active { cursor: grabbing; }
+    svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .logo { display: grid; place-items: center; width: 32px; height: 32px; margin-right: 6px; border-radius: 10px; color: #0b1521; background: linear-gradient(135deg, #ffb199, #ff6b8b); }
+    .logo svg { width: 20px; height: 20px; }
+    .brand { flex: 1; min-width: 0; }
+    .brand strong { display: block; font-size: 13px; font-weight: 700; }
+    #mode { display: block; color: #8aa4bd; font-size: 11px; }
+    button, select, input { font: inherit; }
+    button { cursor: pointer; color: #dce8f3; background: #14263a; border: 1px solid #25405a; border-radius: 8px; padding: 6px 11px; }
+    button:hover:not(:disabled) { background: #1b334c; border-color: #3b5f80; }
+    button:disabled { cursor: default; opacity: .4; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #ff8fa6; outline-offset: 1px; }
+    .icon { display: grid; place-items: center; width: 29px; height: 29px; padding: 0; background: transparent; border-color: transparent; color: #9db4ca; }
+    .icon.small { width: 26px; height: 26px; }
+    .spinning svg { animation: spin .9s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .statusbar { display: flex; align-items: center; gap: 8px; padding: 0 13px 10px; color: #a9bed3; font-size: 11px; }
+    #status { margin: 0; }
+    #dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: #5b7189; }
+    #dot[data-tone="ready"] { background: #54d6a0; box-shadow: 0 0 8px #54d6a0aa; }
+    #dot[data-tone="busy"] { background: #ffc857; animation: blink 1s ease-in-out infinite; }
+    #dot[data-tone="warn"] { background: #ff6b6b; }
+    @keyframes blink { 50% { opacity: .3; } }
+    .toolbar { display: flex; gap: 6px; padding: 0 12px 10px; }
+    input, select { color: #e9f1f8; background: #081019; border: 1px solid #22394f; border-radius: 9px; padding: 7px 10px; outline: none; }
+    input:focus, select:focus { border-color: #ff8fa6; }
+    #filter { flex: 1; min-width: 0; }
+    #order { max-width: 130px; }
+    #tiers { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 12px 10px; }
+    .tier { padding: 2px 9px; font-size: 10px; border-radius: 99px; color: var(--tier, #c4d5e6); background: transparent; }
+    .tier[aria-pressed="true"] { background: #1c344e; border-color: var(--tier, #7d9ab5); }
+    [data-tier="krillion"] { --tier: #ffcf5c; }
+    [data-tier="deepcut"] { --tier: #bf9bff; }
+    [data-tier="rare"] { --tier: #5cc8ff; }
+    [data-tier="schooler"] { --tier: #62dba5; }
+    [data-tier="tooclever"] { --tier: #ff9f68; }
+    [data-tier="plankton"] { --tier: #93a8bd; }
+    #body { min-height: 0; overflow: auto; padding: 10px; border-top: 1px solid #1a2d40; }
+    #answer-list { display: grid; gap: 9px; }
+    .card { padding: 11px; background: #101e2e; border: 1px solid #1e3449; border-radius: 12px; }
+    .card.active { border-color: #ff8fa6; }
+    .card-head { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 9px; }
+    .number { flex: none; display: grid; place-items: center; width: 19px; height: 19px; border-radius: 6px; background: #1b3249; color: #9db4ca; font-size: 10px; font-weight: 700; }
+    .question { margin: 0; font-size: 12px; font-weight: 600; color: #c8d9ea; overflow-wrap: anywhere; }
+    .top { padding: 10px; border-radius: 10px; background: #0a1622; border: 1px solid #1f364b; border-left: 3px solid var(--tier, #ff8fa6); }
+    .top-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .answer-text { font-size: 17px; font-weight: 750; overflow-wrap: anywhere; min-width: 0; }
+    .chip { flex: none; font-size: 9px; font-weight: 700; padding: 2px 7px; border-radius: 99px; color: var(--tier, #c4d5e6); border: 1px solid var(--tier, #3b5f80); }
+    .detail { color: #8aa4bd; font-size: 10px; margin: 3px 0 8px; }
+    .actions { display: flex; gap: 6px; }
+    .actions button { font-size: 11px; }
+    .primary { flex: 1; font-weight: 700; color: #220a10; background: #ff8fa6; border-color: #ff8fa6; }
+    .primary:hover:not(:disabled) { background: #ffa6b8; border-color: #ffa6b8; }
+    .lines { margin-top: 6px; }
+    .line { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid #172a3d; }
+    .use { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; text-align: left; padding: 6px 4px; background: transparent; border-color: transparent; }
+    .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tier, #4d6883); }
+    .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .value { flex: none; color: var(--tier, #8aa4bd); font-size: 10px; font-variant-numeric: tabular-nums; }
+    .link { display: block; margin-top: 8px; padding: 0; font-size: 11px; color: #8fc4ee; background: none; border: 0; }
+    .link:hover:not(:disabled) { background: none; text-decoration: underline; }
+    .progress { height: 2px; margin-top: 9px; border-radius: 2px; background: linear-gradient(90deg, transparent, #ff8fa6, transparent) 0 0 / 40% 100% no-repeat #172a3d; animation: slide 1.1s linear infinite; }
+    @keyframes slide { from { background-position: -70% 0; } to { background-position: 170% 0; } }
+    .empty { margin: 4px 0; color: #9db4ca; font-size: 12px; }
+    .note { margin: 8px 0 0; color: #7f99b2; font-size: 10px; }
+    #settings h2 { margin: 0 0 6px; font-size: 12px; }
+    #settings section { padding: 11px; margin-bottom: 9px; background: #101e2e; border: 1px solid #1e3449; border-radius: 12px; }
+    #settings p { margin: 6px 0; color: #8aa4bd; font-size: 11px; }
+    .field { display: grid; gap: 4px; margin: 8px 0; color: #b4c8db; font-size: 11px; }
+    .check { display: flex; align-items: center; gap: 7px; margin: 9px 0; color: #b4c8db; font-size: 11px; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; }
+    #diagnostic-list { list-style: none; max-height: 130px; overflow: auto; margin: 6px 0 0; padding: 0; color: #7f99b2; font: 10px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; }
+    footer { display: flex; justify-content: space-between; gap: 8px; padding: 8px 13px; color: #6f89a2; font-size: 10px; border-top: 1px solid #1a2d40; }
+    footer a, #settings a { color: #8fc4ee; text-decoration: none; }
+    #toast { position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); max-width: 90%; padding: 6px 12px; border-radius: 99px; background: #e9f1f8; color: #0b1521; font-size: 11px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+    #open { display: flex; align-items: center; gap: 8px; padding: 9px 14px 9px 11px; border-radius: 99px; background: #0b1521; box-shadow: 0 8px 25px #0009; cursor: grab; touch-action: none; user-select: none; }
+    #open svg { color: #ff8fa6; }
+    #open[data-turn="true"] { border-color: #ff6b8b; animation: turn 1.1s ease-in-out infinite; }
+    :host([data-popup]) { position: static; }
+    :host([data-popup]) #panel { width: 100vw; max-height: 100vh; height: 100vh; border: 0; border-radius: 0; }
+    :host([data-popup]) #body { flex: 1; }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+  `;
+
+  const TEMPLATE = () => `
+    <style>${STYLES}</style>
+    <button id="open" type="button" title="Drag to move, click to open" hidden>${iconSvg('logo')}<span>Companion</span></button>
+    <section id="panel" aria-label="Krillion Companion">
+      <header>
+        <span class="logo">${iconSvg('logo')}</span>
+        <div class="brand"><strong>Krillion Companion</strong><span id="mode">Loading</span></div>
+        <button id="refresh" class="icon" type="button" title="Refresh" aria-label="Refresh">${iconSvg('refresh')}</button>
+        <button id="detach" class="icon" type="button" title="Open in a separate window" aria-label="Open in a separate window">${iconSvg('popout')}</button>
+        <button id="gear" class="icon" type="button" title="Settings" aria-label="Settings">${iconSvg('settings')}</button>
+        <button id="hide" class="icon" type="button" title="Minimize (Alt+K)" aria-label="Minimize">${iconSvg('hide')}</button>
+      </header>
+      <div class="statusbar"><span id="dot"></span><p id="status" role="status">Waiting for Krillion…</p></div>
+      <div id="main-tools">
+        <div class="toolbar">
+          <input id="filter" type="search" placeholder="Search answers" aria-label="Search answers">
+          <select id="order" aria-label="Answer order">
+            <option value="rare">Rarest first</option>
+            <option value="common">Common first</option>
+            <option value="alpha">A to Z</option>
+            <option value="reverse">Z to A</option>
+            <option value="short">Shortest</option>
+            <option value="long">Longest</option>
+            <option value="shuffle">Shuffle</option>
+          </select>
+        </div>
+        <div id="tiers" hidden></div>
+      </div>
+      <div id="body">
+        <div id="answer-list"></div>
+        <div id="settings" hidden>
+          <section>
+            <h2>AI guesses (optional)</h2>
+            <p>Add your own <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">Groq API key</a> to get guesses when no source has an answer.</p>
+            <label class="field">API key<input id="groq-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste key, then save"></label>
+            <label class="field">Model<input id="groq-model" type="text" spellcheck="false"></label>
+            <label class="check"><input id="groq-auto" type="checkbox"> Ask automatically when nothing is found</label>
+            <div class="buttons"><button id="groq-save" type="button">Save</button><button id="groq-test" type="button">Test</button><button id="groq-remove" type="button">Remove key</button></div>
+            <p id="ai-status"></p>
+          </section>
+          <section>
+            <h2>Saved answers</h2>
+            <p id="cache-summary"></p>
+            <div class="buttons"><button id="clear-cache" type="button">Clear local cache</button></div>
+          </section>
+          <section>
+            <h2>Activity</h2>
+            <ol id="diagnostic-list"></ol>
+          </section>
+          <p>v${VERSION} by ullamua · <a href="https://github.com/ullamua/krillion-companion" target="_blank" rel="noopener noreferrer">Project</a> · History data from the <a href="https://github.com/StruggleYang/krillion-dataset" target="_blank" rel="noopener noreferrer">Krillion dataset</a>, CC BY 4.0</p>
+        </div>
+      </div>
+      <footer><span>Alt+Enter fill</span><span>Alt+K hide</span><span>You press send</span></footer>
+      <div id="toast" role="status" hidden></div>
+    </section>`;
+
+  function setMinimized(minimized) {
+    state.panel.querySelector('#panel').hidden = minimized;
+    state.panel.querySelector('#open').hidden = !minimized;
+    state.prefs.minimized = minimized;
+    savePreferences();
+  }
+
+  function showSettings(visible) {
+    const root = state.panel;
+    root.querySelector('#settings').hidden = !visible;
+    root.querySelector('#answer-list').hidden = visible;
+    root.querySelector('#main-tools').hidden = visible;
+    root.querySelector('#gear').setAttribute('aria-pressed', String(visible));
+    if (visible) renderDiagnostics();
+  }
+
+  function handleShortcut(event) {
+    if (!event.isTrusted || !event.altKey || event.ctrlKey || event.metaKey || !state.host || state.host.hidden) return;
+    if (event.key === 'Enter') fillNextAnswer();
+    else if (event.code === 'KeyK') setMinimized(!state.panel.querySelector('#panel').hidden);
+    else return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function setupDrag(host, root) {
+    const view = () => host.ownerDocument.defaultView ?? window;
+    const applyPosition = (x, y, save = false) => {
+      if (state.popup || host.hidden) return;
+      const rect = host.getBoundingClientRect();
+      const position = {
+        x: Math.max(0, Math.min(x, view().innerWidth - (rect.width || 360))),
+        y: Math.max(0, Math.min(y, view().innerHeight - Math.min(rect.height || 40, view().innerHeight)))
+      };
+      host.style.left = `${position.x}px`;
+      host.style.top = `${position.y}px`;
+      host.style.right = 'auto';
+      if (!save) return;
+      try { localStorage.setItem(PANEL_POSITION_KEY, JSON.stringify(position)); }
+      catch { addDiagnostic('Panel position could not be saved.'); }
+    };
+    try {
+      const saved = JSON.parse(localStorage.getItem(PANEL_POSITION_KEY) || 'null');
+      if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) requestAnimationFrame(() => applyPosition(saved.x, saved.y));
+    } catch { /* The default position is fine. */ }
+
+    const beginDrag = (event, minimized) => {
+      if (event.button !== 0 || (!minimized && event.target.closest('button, input, select, a'))) return;
+      const target = view();
+      const { left, top } = host.getBoundingClientRect();
+      const start = { x: event.clientX, y: event.clientY };
+      let moved = false;
+      if (!minimized) event.preventDefault();
+      const onMove = move => {
+        const dx = move.clientX - start.x;
+        const dy = move.clientY - start.y;
+        if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+        if (moved) applyPosition(left + dx, top + dy);
+      };
+      const onEnd = () => {
+        target.removeEventListener('pointermove', onMove);
+        target.removeEventListener('pointerup', onEnd);
+        target.removeEventListener('pointercancel', onEnd);
+        if (!moved) return;
+        const rect = host.getBoundingClientRect();
+        applyPosition(rect.left, rect.top, true);
+        if (minimized) {
+          state.suppressOpenClick = true;
+          setTimeout(() => { state.suppressOpenClick = false; }, 250);
+        }
+      };
+      target.addEventListener('pointermove', onMove);
+      target.addEventListener('pointerup', onEnd);
+      target.addEventListener('pointercancel', onEnd);
+    };
+    root.querySelector('header').addEventListener('pointerdown', event => beginDrag(event, false));
+    root.querySelector('#open').addEventListener('pointerdown', event => beginDrag(event, true));
+    window.addEventListener('resize', () => {
+      if (!host.style.left) return;
+      const rect = host.getBoundingClientRect();
+      applyPosition(rect.left, rect.top);
+    });
+  }
+
+  function setupDetach(host, root) {
+    const button = root.querySelector('#detach');
+    const attach = closePopup => {
+      const popup = state.popup;
+      state.popup = null;
+      host.removeAttribute('data-popup');
+      state.originDocument.body.append(host);
+      if (closePopup && popup && !popup.closed) popup.close();
+      updateActive();
+    };
+    button.addEventListener('click', () => {
+      if (state.popup) return attach(true);
+      let popup;
+      try {
+        popup = window.open('', '_blank', 'popup,width=390,height=720,resizable=yes');
+        if (!popup || popup.closed) throw new Error('Popup was blocked');
+        popup.opener = null;
+        popup.document.title = 'Krillion Companion';
+        popup.document.body.style.cssText = 'margin:0;background:#0b1521';
+        state.popup = popup;
+        host.setAttribute('data-popup', '');
+        popup.document.body.append(host);
+        popup.addEventListener('keydown', handleShortcut, true);
+        popup.addEventListener('pagehide', () => { if (state.popup === popup) attach(false); }, { once: true });
+      } catch (error) {
+        popup?.close();
+        addDiagnostic(`Could not open a separate window: ${error.message}`);
+        toast('The browser blocked the new window');
+      }
+    });
+    window.addEventListener('pagehide', () => { if (state.popup) attach(true); });
+  }
+
+  function setupGroqControls(root) {
+    const key = root.querySelector('#groq-key');
+    const model = root.querySelector('#groq-model');
+    const auto = root.querySelector('#groq-auto');
+    const status = root.querySelector('#ai-status');
+    const save = () => {
+      saveGroqSettings(key.value, model.value, auto.checked);
+      key.value = '';
+    };
+    model.value = state.groq.model;
+    auto.checked = state.groq.auto;
+    status.textContent = !state.groq.available ? 'Needs Tampermonkey or Violentmonkey.'
+      : state.groq.apiKey ? `Key saved. Using ${state.groq.model}.` : 'Off. Everything else works without it.';
+    root.querySelector('#groq-save').addEventListener('click', () => {
+      try {
+        save();
+        status.textContent = state.groq.apiKey ? `Saved. Using ${state.groq.model}.` : 'Enter a key to turn this on.';
+        renderList();
+      } catch (error) { status.textContent = error.message; }
+    });
+    root.querySelector('#groq-test').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      try { if (key.value.trim()) save(); }
+      catch (error) { status.textContent = error.message; return; }
+      if (!state.groq.apiKey) { status.textContent = 'Save a key first.'; return; }
+      status.textContent = 'Testing…';
+      button.disabled = true;
+      try {
+        await testGroqConnection();
+        status.textContent = `Connected to ${state.groq.model}.`;
+        renderList();
+      } catch (error) {
+        status.textContent = error.message;
+        addDiagnostic(`Groq test failed: ${error.message}`);
+      } finally { button.disabled = false; }
+    });
+    root.querySelector('#groq-remove').addEventListener('click', () => {
+      const removed = removeGroqSettings();
+      key.value = '';
+      auto.checked = false;
+      model.value = state.groq.model;
+      status.textContent = removed ? 'Key removed.' : 'This userscript manager cannot remove stored settings.';
+      renderList();
+    });
+  }
+
+  function clearCache() {
+    if (!confirm('Clear saved answers, refused answers and the downloaded archive index from this browser?')) return;
+    state.db.clear();
+    state.dbAnswerCount = 0;
+    state.archiveIndex.clear();
+    state.fullAnswers.clear();
+    state.reference.clear();
+    state.loaded = { history: false, packsAt: 0, popularityAt: 0 };
+    state.requestCache.clear();
+    state.misses.clear();
+    state.meta = { archiveFetchedAt: 0 };
+    state.historyRetryAt = state.archiveRetryAt = state.dailyPopularityRetryAt = state.publicPackRetryAt = 0;
+    state.lexiconLoaded.clear();
+    state.specificPackRetryAt.clear();
+    for (const name of [DB_KEY, ARCHIVE_CACHE_KEY, MISS_KEY, 'krillion-helper:answer-history:v1',
+      'krillion-helper:archive-index:v1', 'krillion-helper:party-answers:v1']) localStorage.removeItem(name);
+    addDiagnostic('Local answer cache cleared.');
+    showSettings(false);
+    load(context());
+  }
+
+  function createInterface() {
+    if (!document.body || document.getElementById('krillion-companion-root')) return;
+    const host = document.createElement('aside');
+    host.id = 'krillion-companion-root';
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = TEMPLATE();
+    document.body.append(host);
+    state.host = host;
+    state.panel = root;
+
+    // Typing in the panel must not trigger the game's own keyboard handling.
+    for (const type of ['keydown', 'keyup', 'keypress']) host.addEventListener(type, event => event.stopPropagation());
+    window.addEventListener('keydown', handleShortcut, true);
+    setupDrag(host, root);
+    setupDetach(host, root);
+    setupGroqControls(root);
+
+    root.querySelector('#hide').addEventListener('click', () => setMinimized(true));
+    root.querySelector('#open').addEventListener('click', () => { if (!state.suppressOpenClick) setMinimized(false); });
+    root.querySelector('#gear').addEventListener('click', () => showSettings(root.querySelector('#settings').hidden));
+    root.querySelector('#refresh').addEventListener('click', () => load(context()));
+    root.querySelector('#clear-cache').addEventListener('click', clearCache);
+    root.querySelector('#filter').addEventListener('input', event => {
+      state.filter = event.target.value.trim();
+      renderList();
+    });
+    const order = root.querySelector('#order');
+    order.value = state.prefs.order;
+    order.addEventListener('change', () => {
+      state.prefs.order = order.value;
+      state.shuffleRanks.clear();
+      savePreferences();
+      renderList();
+    });
+    if (state.prefs.minimized) setMinimized(true);
   }
 
   function mount() {
-    if (!document.body) return;
-    readPreferences();
-    readStore();
-    readGroqSettings();
-    migrateLegacyCache();
     createInterface();
     updateActive();
-    state.timers.push(setInterval(updateActive, 1200));
+    state.timers.push(setInterval(updateActive, 700));
     window.addEventListener('storage', event => {
       if (event.key !== DB_KEY || !event.newValue) return;
       readStore();
-      if (context()?.kind === 'party') load(context());
     });
     window.addEventListener('pagehide', () => {
-      state.timers.forEach(clearInterval);
       if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; saveStore(); }
-    }, { once: true });
+    });
   }
 
-  observeFetch();
-  observePartyStreams();
+  readPreferences();
+  readStore();
+  readMisses();
+  readGroqSettings();
+  migrateLegacyCache();
+  installHooks();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, { once: true });
   else mount();
 })();
