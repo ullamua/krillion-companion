@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Krillion Companion
 // @namespace    https://github.com/ullamua/krillion-companion
-// @version      2.0.0
+// @version      2.0.2
 // @description  Answer lookup, rarity sorting, history recovery and Puffer Party suggestions for Krillion.
 // @author       ullamua
 // @homepageURL  https://github.com/ullamua/krillion-companion
@@ -18,7 +18,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.0';
+  const VERSION = '2.0.2';
   const DB_KEY = 'krillion-companion:answers:v2';
   const PREF_KEY = 'krillion-companion:preferences:v1';
   const ARCHIVE_CACHE_KEY = 'krillion-companion:archive-index:v1';
@@ -58,6 +58,9 @@
     historyPromise: null,
     requestCache: new Map(),
     archivePromise: null,
+    archiveRetryAt: 0,
+    saveTimer: null,
+    historyRetryAt: 0,
     current: null,
     rows: [],
     diagnostics: [],
@@ -135,16 +138,29 @@
 
   function saveStore() {
     try {
-      let entries = [...state.db.values()].map(entry => ({ ...entry, answers: entry.answers.slice(0, MAX_ANSWERS) }));
-      entries.sort((a, b) => b.updatedAt - a.updatedAt);
-      entries = entries.slice(0, MAX_QUESTIONS);
-      let raw = JSON.stringify({ version: 2, savedAt: Date.now(), meta: state.meta, entries });
-      while (raw.length > MAX_DB_CHARS && entries.length) {
-        entries.pop();
-        raw = JSON.stringify({ version: 2, savedAt: Date.now(), meta: state.meta, entries });
+      const candidates = [...state.db.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_QUESTIONS);
+      const meta = JSON.stringify(state.meta);
+      const encoded = [];
+      let size = meta.length + 80;
+      for (const entry of candidates) {
+        const value = JSON.stringify({ ...entry, answers: entry.answers.slice(0, MAX_ANSWERS) });
+        if (size + value.length + 1 > MAX_DB_CHARS) continue;
+        encoded.push(value);
+        size += value.length + 1;
       }
+      const raw = `{"version":2,"savedAt":${Date.now()},"meta":${meta},"entries":[${encoded.join(',')}]}`;
       localStorage.setItem(DB_KEY, raw);
     } catch { addDiagnostic('Browser storage is full or unavailable. Current-session answers still work.'); }
+  }
+
+  function scheduleStoreSave() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(() => {
+      state.saveTimer = null;
+      saveStore();
+    }, 650);
   }
 
   function readPreferences() {
@@ -257,7 +273,9 @@
 
   async function fetchText(url, options = {}, limit = 16000000) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), options.timeout ?? 18000);
+    const timeoutMs = options.timeout ?? 22000;
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     try {
       const response = await nativeFetch(url, {
         credentials: options.credentials ?? 'omit',
@@ -276,6 +294,9 @@
       const text = await response.text();
       if (text.length > limit) throw new Error('Response is larger than the allowed limit');
       return text;
+    } catch (error) {
+      if (timedOut && error.name === 'AbortError') throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)} seconds`);
+      throw error;
     } finally { clearTimeout(timeout); }
   }
 
@@ -308,15 +329,17 @@
     return response.json();
   }
 
-  async function syncDailyDataset() {
+  async function syncDailyDataset(options = {}) {
     if (state.historyPromise) return state.historyPromise;
     if (Date.now() - state.meta.historyFetchedAt < DAY) return;
+    if (Date.now() < state.historyRetryAt) throw new Error('Historical dataset retry is paused after a recent failure.');
     state.historyPromise = (async () => {
-      setStatus('Updating the historical answer database...');
+      if (!options.silent) setStatus('Updating the historical answer database...');
       try {
         const dives = await fetchJson(HISTORY_URL, { limit: 22000000, timeout: 25000 });
         if (!Array.isArray(dives)) throw new Error('Unexpected dataset format');
         let questions = 0;
+        let processed = 0;
         for (const dive of dives.slice(0, 1800)) {
           if (!/^\d{4}-\d{2}-\d{2}$/.test(dive?.date ?? '') || !Array.isArray(dive.prompts)) continue;
           for (const prompt of dive.prompts) {
@@ -334,12 +357,15 @@
               questions++;
             }
           }
+          if (++processed % 35 === 0) await new Promise(resolve => setTimeout(resolve, 0));
         }
         if (!questions) throw new Error('No usable historical records were found');
         state.meta.historyFetchedAt = Date.now();
+        state.historyRetryAt = 0;
         saveStore();
         addDiagnostic(`Historical dataset refreshed. ${questions} question records imported.`);
       } catch (error) {
+        state.historyRetryAt = Date.now() + 30 * 60 * 1000;
         addDiagnostic(`Historical dataset unavailable: ${error.message}`);
         throw error;
       } finally {
@@ -382,12 +408,14 @@
   async function syncArchiveIndex() {
     if (state.archivePromise) return state.archivePromise;
     if (Date.now() - state.meta.archiveFetchedAt < 12 * HOUR && state.archiveIndex.size) return;
+    if (Date.now() < state.archiveRetryAt) throw new Error('Archive retry is paused after a recent failure.');
     state.archivePromise = (async () => {
       try {
-        const dives = await fetchJson(ARCHIVE_INDEX_URL, { limit: 1400000, timeout: 18000 });
+        const dives = await fetchJson(ARCHIVE_INDEX_URL, { limit: 1400000, timeout: 30000 });
         state.archiveIndex = parseArchiveIndex(dives);
         if (!state.archiveIndex.size) throw new Error('The archive index contained no usable questions');
         state.meta.archiveFetchedAt = Date.now();
+        state.archiveRetryAt = 0;
         try {
           const entries = [...state.archiveIndex].map(([key, value]) => [key, { ...value, sample: value.sample.slice(0, 3) }]);
           const cache = JSON.stringify({ savedAt: Date.now(), entries });
@@ -396,6 +424,7 @@
         saveStore();
         addDiagnostic(`Archive index refreshed. ${state.archiveIndex.size} questions indexed.`);
       } catch (error) {
+        state.archiveRetryAt = Date.now() + 15 * 60 * 1000;
         addDiagnostic(`Archive index unavailable: ${error.message}`);
         throw error;
       } finally {
@@ -544,7 +573,8 @@
     if (partyMatch) {
       const code = partyMatch[1]?.toUpperCase();
       const party = code && state.party?.code === code ? state.party : null;
-      return { kind: 'party', code: code ?? '', party, key: `party:${code ?? 'lobby'}:${party?.revision ?? 0}` };
+      return { kind: 'party', code: code ?? '', party,
+        key: `party:${code ?? 'lobby'}:${party?.phase ?? 'connecting'}:${party?.identity ?? ''}` };
     }
     const pack = PACKS[path];
     if (!pack) return null;
@@ -624,10 +654,10 @@
     let publishedSignature = '';
     function publish(phase, category = null, complete = false) {
       if (feedId !== state.partyFeedId) return;
-      const signature = JSON.stringify([code, phase, category?.index, category?.text, category?.accepted, complete, [...used].sort()]);
+      const signature = JSON.stringify([code, phase, identity, category?.accepted, complete, [...used].sort()]);
       if (signature === publishedSignature) return;
       publishedSignature = signature;
-      state.party = { code, phase, category, used: new Set(used), complete, revision: (state.party?.revision ?? 0) + 1 };
+      state.party = { code, phase, category, identity, used: new Set(used), complete, revision: (state.party?.revision ?? 0) + 1 };
       renderCurrent();
     }
     function reset(phase) {
@@ -646,6 +676,7 @@
       const nextIdentity = JSON.stringify([gameId, category?.index, questionKey(category?.text)]);
       const sameCategory = identity === nextIdentity;
       const oldSeq = lastSeq;
+      let learnedNewAnswer = false;
       if (!sameCategory) { used = new Set(); lastSeq = -1; }
       identity = nextIdentity;
       let marker = null;
@@ -659,14 +690,14 @@
           (marker === null && currentMarker < 0 && sameCategory && isNew));
         if (!belongs) continue;
         used.add(answerKey(event.answer));
-        mergeAnswers(category.text, [{ answer: event.answer, tier: event.tier, score: TIERS.get(event.tier)?.score ?? null,
-          source: 'party', date: new Date().toISOString().slice(0, 10) }]);
+        learnedNewAnswer = mergeAnswers(category.text, [{ answer: event.answer, tier: event.tier, score: TIERS.get(event.tier)?.score ?? null,
+          source: 'party', date: new Date().toISOString().slice(0, 10) }]) > 0 || learnedNewAnswer;
       }
       for (const event of next.events) if (Number.isSafeInteger(event.seq)) lastSeq = Math.max(lastSeq, event.seq);
       room = { ...next, events: next.events };
       const complete = category?.accepted != null && used.size >= category.accepted;
       publish(next.phase, category, complete);
-      saveStore();
+      if (learnedNewAnswer) scheduleStoreSave();
     }
     return {
       receive(message) {
@@ -1075,45 +1106,87 @@
       render();
       return;
     }
+
     const lookup = partyRuleLookup(party.category.text);
     if (lookup.unsupported) {
       state.rows = [{ index: 0, question: party.category.text, answers: [], loading: false,
-        note: 'This restriction is not recognized yet, so the helper is not reusing unrestricted answers.', contextKey: current.key }];
+        note: 'This restriction is not recognized yet, so unrestricted answers are not being reused.', contextKey: current.key }];
       render();
       setStatus('This Party restriction is not supported yet.');
       return;
     }
-    const saved = cachedAnswers(lookup.base);
-    const exact = cachedAnswers(lookup.key);
-    let suggestions = combineAnswers(saved, exact).filter(item =>
-      (!lookup.allows || lookup.allows(item.answer)) && !party.used.has(answerKey(item.answer)));
+
+    const filterUsed = items => items.filter(item => {
+      const latestParty = state.party?.code === current.code ? state.party : party;
+      return (!lookup.allows || lookup.allows(item.answer)) && !latestParty.used.has(answerKey(item.answer));
+    });
+    const available = () => combineAnswers(cachedAnswers(lookup.base), cachedAnswers(lookup.key));
+    let allSuggestions = available();
+    let suggestions = filterUsed(allSuggestions);
+    const row = { index: 0, question: party.category.text, answers: suggestions, allAnswers: allSuggestions,
+      loading: !suggestions.length, note: suggestions.length ? 'Saved examples and answers previously accepted in Party.' :
+        'No saved examples yet. Searching historical sources in the background.', contextKey: current.key };
+    state.rows = [row];
+    render();
+
     if (!suggestions.length) {
+      setStatus('Checking saved answers and the historical Daily Dive dataset...');
       try {
-        await syncDailyDataset();
+        await syncDailyDataset({ silent: true });
         if (loadId !== state.loadId) return;
-        suggestions = combineAnswers(cachedAnswers(lookup.base), cachedAnswers(lookup.key))
-          .filter(item => (!lookup.allows || lookup.allows(item.answer)) && !party.used.has(answerKey(item.answer)));
-      } catch { /* Saved and locally learned answers remain available. */ }
+        allSuggestions = available();
+        row.allAnswers = allSuggestions;
+        suggestions = filterUsed(allSuggestions);
+        row.answers = suggestions;
+        row.note = suggestions.length ? 'Recovered from the historical dataset.' : 'No matching Daily Dive question. Checking the archive.';
+        render();
+      } catch (error) {
+        if (loadId !== state.loadId) return;
+        addDiagnostic(`Party dataset lookup failed: ${error.message}`);
+        row.note = 'The historical dataset could not be loaded. Checking the archive.';
+        render();
+      }
     }
+
     if (!suggestions.length) {
+      setStatus('Checking the historical answer archive...');
       try {
         await syncArchiveIndex();
         if (loadId !== state.loadId) return;
         const indexed = state.archiveIndex.get(lookup.base);
         if (indexed) {
           const archived = await archiveAnswers(lookup.base, indexed);
-          mergeAnswers(lookup.base, archived);
-          saveStore();
-          suggestions = combineAnswers(archived, cachedAnswers(lookup.base), cachedAnswers(lookup.key))
-            .filter(item => (!lookup.allows || lookup.allows(item.answer)) && !party.used.has(answerKey(item.answer)));
+          if (loadId !== state.loadId) return;
+          if (archived.length) {
+            mergeAnswers(lookup.base, archived);
+            saveStore();
+          }
+          allSuggestions = available();
+          row.allAnswers = allSuggestions;
+          suggestions = filterUsed(allSuggestions);
+          row.answers = suggestions;
+          render();
         }
-      } catch (error) { addDiagnostic(`Party archive lookup failed: ${error.message}`); }
+      } catch (error) {
+        if (loadId !== state.loadId) return;
+        addDiagnostic(`Party archive lookup failed: ${error.message}`);
+        row.note = `Archive lookup failed: ${error.message}`;
+      }
     }
-    state.rows = [{ index: 0, question: party.category.text, answers: suggestions, loading: false,
-      note: party.complete ? 'The room reports that this category is complete.' :
-        'Suggestions are historical or previously accepted examples. Used-answer tracking can miss earlier plays after a reconnect.', contextKey: current.key }];
+
+    if (loadId !== state.loadId) return;
+    row.allAnswers = allSuggestions;
+    row.answers = filterUsed(allSuggestions);
+    row.loading = false;
+    row.note = row.answers.length
+      ? 'Suggestions are historical or previously accepted examples. Used-answer tracking updates as the round changes.'
+      : 'No matching historical answers are available for this category yet. Answers accepted in this room will be saved for later.';
+    const latestParty = state.party?.code === current.code ? state.party : party;
+    if (latestParty.complete) row.note = 'The room reports that this category is complete. ' + row.note;
     render();
-    setStatus(`${suggestions.length} unused suggestion${suggestions.length === 1 ? '' : 's'} for this category.`);
+    setStatus(row.answers.length
+      ? `${row.answers.length} unused suggestion${row.answers.length === 1 ? '' : 's'} for this category.`
+      : 'No saved answers found for this category.');
   }
 
   async function load(current = context()) {
@@ -1147,7 +1220,21 @@
   function renderCurrent() {
     if (!state.panel) return;
     const next = context();
-    if (next?.kind === 'party' || state.current?.kind === 'party') load(next);
+    if (next?.kind !== 'party' && state.current?.kind !== 'party') return;
+    if (next?.kind === 'party' && state.current?.kind === 'party' && next.key === state.current.key) {
+      state.current = next;
+      const row = state.rows[0];
+      if (row?.allAnswers) {
+        const used = next.party?.used ?? new Set();
+        row.answers = row.allAnswers.filter(item => !used.has(answerKey(item.answer)));
+        row.contextKey = next.key;
+        if (row.answers.length) row.note = 'Suggestions update as answers are used in this round.';
+        render();
+        if (!row.loading) setStatus(`${row.answers.length} unused suggestion${row.answers.length === 1 ? '' : 's'} for this category.`);
+      }
+      return;
+    }
+    load(next);
   }
 
   function createInterface() {
@@ -1349,19 +1436,16 @@
     readStore();
     createInterface();
     updateActive();
-    state.timers.push(setInterval(updateActive, 800));
-    state.timers.push(setInterval(() => {
-      if (context()?.kind === 'party' && !document.hidden) {
-        const current = context();
-        if (current.key !== state.current?.key) load(current);
-      }
-    }, 1200));
+    state.timers.push(setInterval(updateActive, 1200));
     window.addEventListener('storage', event => {
       if (event.key !== DB_KEY || !event.newValue) return;
       readStore();
       if (context()?.kind === 'party') load(context());
     });
-    window.addEventListener('pagehide', () => state.timers.forEach(clearInterval), { once: true });
+    window.addEventListener('pagehide', () => {
+      state.timers.forEach(clearInterval);
+      if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; saveStore(); }
+    }, { once: true });
   }
 
   observeFetch();
